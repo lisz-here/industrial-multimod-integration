@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from PIL import Image
 
 from ind_multimod.bus import DriveFileBus
+from ind_multimod.data import resolve_manifest_image_path
 from ind_multimod.edge import (
     EdgeDetector,
     PyTorchFewShotPrototypeDetector,
@@ -97,8 +98,10 @@ def run_step02(
     )
     latencies: list[float] = []
 
+    ds_dir = workspace / "datasets" / "stage1a_aoi"
     for item in manifest:
-        img = Image.open(item["image_path"]).convert("RGB")
+        img_path = resolve_manifest_image_path(ds_dir, item)
+        img = Image.open(img_path).convert("RGB")
         t0 = time.perf_counter()
         candidates = detector.detect(img, candidate_floor_factor=min(0.55, alpha))
         anom = patchcore.check(img)

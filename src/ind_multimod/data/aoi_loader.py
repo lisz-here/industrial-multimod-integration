@@ -1,9 +1,10 @@
-"""Load public Optical AOI wire-bond reference samples and Roboflow AOI/X-Ray datasets."""
+"""Load and persist Optical AOI wire-bond samples and Roboflow AOI/X-Ray datasets on Google Drive."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import tarfile
 from typing import Any
 
 import httpx
@@ -12,6 +13,7 @@ from PIL import Image, ImageDraw, ImageEnhance
 
 GH_WIREBOND_SAMPLES_RAW = "https://raw.githubusercontent.com/Avishek2410/bondsight/main"
 
+# Support set reference micrographs (MIT License)
 OPTICAL_AOI_SAMPLE_FILES: tuple[tuple[str, str, str], ...] = (
     ("samples/good.png", "OK", "good"),
     ("samples/broken_wire.png", "NG", "broken_wire"),
@@ -22,6 +24,20 @@ OPTICAL_AOI_SAMPLE_FILES: tuple[tuple[str, str, str], ...] = (
     ("samples/sagging_loop.png", "NG", "sagging_loop"),
     ("samples/wire_short.png", "NG", "wire_short"),
     ("samples/wire_sweep.png", "NG", "wire_sweep"),
+)
+
+# Held-out distinct variant micrographs for realistic strip evaluation (MIT License)
+OPTICAL_AOI_VARIANT_FILES: tuple[tuple[str, str, str], ...] = (
+    ("samples/variants/broken_wire.jpg", "NG", "broken_wire"),
+    ("samples/variants/lifted_ball.jpg", "NG", "lifted_ball"),
+    ("samples/variants/lifted_stitch.jpg", "NG", "lifted_stitch"),
+    ("samples/variants/missing_wire.jpg", "NG", "missing_wire"),
+    ("samples/variants/mould_flow_sweep.jpg", "NG", "wire_sweep"),
+    ("samples/variants/off_center_ball.jpg", "NG", "off_center_ball"),
+    ("samples/variants/repetitive_wire3.jpg", "OK", "good"),
+    ("samples/variants/sagging_loop.jpg", "NG", "sagging_loop"),
+    ("samples/variants/wire_short.jpg", "NG", "wire_short"),
+    ("samples/variants/wire_sweep.jpg", "NG", "wire_sweep"),
 )
 
 ROBOFLOW_WIREBOND_DATASETS: dict[str, dict[str, Any]] = {
@@ -64,6 +80,8 @@ ROBOFLOW_WIREBOND_DATASETS: dict[str, dict[str, Any]] = {
     },
 }
 
+BUNDLE_FILENAME = "stage1a_aoi_dataset_bundle.tar.gz"
+
 
 def _download_file(url: str, target: Path, timeout: float = 120.0) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -80,17 +98,67 @@ def _download_file(url: str, target: Path, timeout: float = 120.0) -> Path:
     return target
 
 
+def unpack_drive_dataset_bundle_if_needed(datasets_root: str | Path) -> bool:
+    """If `stage1a_aoi_dataset_bundle.tar.gz` was pre-uploaded to Drive, unpack once locally on Drive."""
+    root = Path(datasets_root)
+    manifest_file = root / "stage1a_aoi" / "stage1a_strip_manifest.json"
+    bundle_file = root / BUNDLE_FILENAME
+    if manifest_file.exists():
+        return True
+    if bundle_file.exists():
+        print(f"[DriveData] Unpacking pre-uploaded Drive dataset bundle: {bundle_file}")
+        with tarfile.open(bundle_file, "r:gz") as tar:
+            tar.extractall(path=root)
+        return manifest_file.exists()
+    return False
+
+
+def resolve_manifest_image_path(dataset_dir: str | Path, item: dict[str, Any]) -> Path:
+    """Resolve portable relative image path across Mac and Google Colab Drive mounts."""
+    base = Path(dataset_dir)
+    rel = item.get("rel_image_path")
+    if rel:
+        candidate = base / str(rel)
+        if candidate.exists():
+            return candidate
+    raw_p = Path(str(item["image_path"]))
+    if raw_p.exists():
+        return raw_p
+    return base / "validation_strip_72" / str(item["image_name"])
+
+
 def ensure_optical_aoi_samples(dataset_dir: str | Path) -> list[dict[str, str]]:
-    """Download curated MIT-licensed Optical AOI wire-bond reference images for instant setup."""
-    raw_dir = Path(dataset_dir) / "optical_aoi_refs"
+    """Ensure Optical AOI support & held-out variant micrographs exist in Drive."""
+    ds_root = Path(dataset_dir)
+    ref_dir = ds_root / "optical_aoi_refs"
+    var_dir = ds_root / "optical_aoi_variants"
     manifest: list[dict[str, str]] = []
+
     for rel_path, verdict, cls_name in OPTICAL_AOI_SAMPLE_FILES:
         fname = Path(rel_path).name
         local_path = _download_file(
-            f"{GH_WIREBOND_SAMPLES_RAW}/{rel_path}", raw_dir / fname
+            f"{GH_WIREBOND_SAMPLES_RAW}/{rel_path}", ref_dir / fname
         )
         manifest.append(
             {
+                "split": "support",
+                "rel_image_path": f"optical_aoi_refs/{fname}",
+                "image_path": str(local_path),
+                "image_name": fname,
+                "ground_truth_verdict": verdict,
+                "ground_truth_class": cls_name,
+            }
+        )
+
+    for rel_path, verdict, cls_name in OPTICAL_AOI_VARIANT_FILES:
+        fname = Path(rel_path).name
+        local_path = _download_file(
+            f"{GH_WIREBOND_SAMPLES_RAW}/{rel_path}", var_dir / fname
+        )
+        manifest.append(
+            {
+                "split": "variant",
+                "rel_image_path": f"optical_aoi_variants/{fname}",
                 "image_path": str(local_path),
                 "image_name": fname,
                 "ground_truth_verdict": verdict,
@@ -100,24 +168,53 @@ def ensure_optical_aoi_samples(dataset_dir: str | Path) -> list[dict[str, str]]:
     return manifest
 
 
+def load_cached_support_samples(dataset_dir: str | Path) -> list[dict[str, str]]:
+    """Read already-persisted support samples from Drive without network access."""
+    ds_root = Path(dataset_dir)
+    ref_dir = ds_root / "optical_aoi_refs"
+    items: list[dict[str, str]] = []
+    for rel_path, verdict, cls_name in OPTICAL_AOI_SAMPLE_FILES:
+        fname = Path(rel_path).name
+        p = ref_dir / fname
+        if p.exists():
+            items.append(
+                {
+                    "split": "support",
+                    "rel_image_path": f"optical_aoi_refs/{fname}",
+                    "image_path": str(p),
+                    "image_name": fname,
+                    "ground_truth_verdict": verdict,
+                    "ground_truth_class": cls_name,
+                }
+            )
+    return items
+
+
 def download_roboflow_wirebond_dataset(
     dataset_key: str,
     api_key: str,
     target_dir: str | Path,
     export_format: str = "yolov8",
+    force: bool = False,
 ) -> Path:
-    """Download any registered Optical AOI (Phase 1A) or X-Ray AXI (Phase 1B) Roboflow dataset."""
+    """Download Roboflow Optical AOI (1A) or X-Ray (1B) dataset once and persist on Drive."""
     if dataset_key not in ROBOFLOW_WIREBOND_DATASETS:
         raise KeyError(
             f"Unknown dataset_key={dataset_key!r}. Valid keys: {list(ROBOFLOW_WIREBOND_DATASETS)}"
         )
+    dest = Path(target_dir) / dataset_key
+    if not force and (dest / "data.yaml").exists():
+        print(f"[DriveData] Reusing persisted Roboflow dataset on Drive: {dest}")
+        return dest
+
     try:
         from roboflow import Roboflow  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise ImportError("Install `pip install roboflow` to pull Roboflow datasets.") from exc
+        raise ImportError(
+            "Install `pip install roboflow` to pull Roboflow datasets."
+        ) from exc
 
     spec = ROBOFLOW_WIREBOND_DATASETS[dataset_key]
-    dest = Path(target_dir) / dataset_key
     dest.mkdir(parents=True, exist_ok=True)
     rf = Roboflow(api_key=api_key)
     project = rf.workspace(spec["workspace"]).project(spec["project"])
@@ -126,7 +223,6 @@ def download_roboflow_wirebond_dataset(
 
 
 def _inject_pad_glare(img: Image.Image, rng: np.random.Generator) -> Image.Image:
-    """Simulate realistic metallic bond-pad specular glare / epoxy highlight on a good unit."""
     canvas = img.convert("RGB").copy()
     w, h = canvas.size
     draw = ImageDraw.Draw(canvas)
@@ -141,14 +237,12 @@ def _inject_pad_glare(img: Image.Image, rng: np.random.Generator) -> Image.Image
 def _inject_unseen_die_contamination(
     img: Image.Image, rng: np.random.Generator
 ) -> Image.Image:
-    """Simulate an unseen foreign particle / die surface scratch outside the 8 wire classes."""
     canvas = img.convert("RGB").copy()
     w, h = canvas.size
     draw = ImageDraw.Draw(canvas)
     cx = int(rng.uniform(0.36, 0.64) * w)
     cy = int(rng.uniform(0.36, 0.64) * h)
     r = max(14, int(min(w, h) * 0.048))
-    # High-contrast foreign particle cluster + radial die scratch
     draw.polygon(
         [
             (cx - r, cy - r // 2),
@@ -159,18 +253,18 @@ def _inject_unseen_die_contamination(
         fill=(18, 22, 28),
         outline=(235, 190, 60),
     )
-    draw.line([(cx - r * 2, cy - r), (cx + r * 2, cy + r)], fill=(245, 245, 245), width=3)
+    draw.line(
+        [(cx - r * 2, cy - r), (cx + r * 2, cy + r)], fill=(245, 245, 245), width=3
+    )
     return canvas
 
 
 def _apply_optical_jitter(img: Image.Image, rng: np.random.Generator) -> Image.Image:
-    """Mild realistic microscope illumination jitter across leadframe units."""
     out = img.convert("RGB")
     b_factor = float(rng.uniform(0.95, 1.05))
     c_factor = float(rng.uniform(0.96, 1.04))
     out = ImageEnhance.Brightness(out).enhance(b_factor)
-    out = ImageEnhance.Contrast(out).enhance(c_factor)
-    return out
+    return ImageEnhance.Contrast(out).enhance(c_factor)
 
 
 def build_stage1a_validation_strip(
@@ -179,27 +273,37 @@ def build_stage1a_validation_strip(
     total_units: int = 72,
     seed: int = 2026,
 ) -> tuple[list[dict[str, Any]], list[Path]]:
-    """Construct a reproducible 72-unit Optical AOI production strip benchmark on Drive.
-
-    Combines real BondSight optical wire-bond samples across 3 Wire Bonder machines:
-    - BONDER-01: Nominal baseline (mostly clean OK units + occasional Pad Specular Glare)
-    - BONDER-02: Capillary wear & USG drop regime (elevated `lifted_stitch` & `off_center_ball`)
-    - BONDER-03: Thermal/airflow disturbance regime (elevated `wire_sweep`, `broken_wire`,
-      plus a few unseen `die_contamination` foreign-particle units for PatchCore + VLM testing)
-    """
-    out_root = Path(output_dir) / "validation_strip_72"
-    good_ref_dir = Path(output_dir) / "fewshot_good_refs"
+    """Construct a portable 72-unit Optical AOI production strip benchmark persisted on Drive."""
+    ds_root = Path(output_dir)
+    out_root = ds_root / "validation_strip_72"
+    good_ref_dir = ds_root / "fewshot_good_refs"
     out_root.mkdir(parents=True, exist_ok=True)
     good_ref_dir.mkdir(parents=True, exist_ok=True)
 
-    by_cls = {item["ground_truth_class"]: Path(item["image_path"]) for item in base_samples}
-    good_img = Image.open(by_cls["good"]).convert("RGB")
+    # Prefer held-out `variant` micrographs for evaluation queries when available, falling back to support
+    support_by_cls: dict[str, Path] = {}
+    query_pool_by_cls: dict[str, list[Path]] = {}
+    for item in base_samples:
+        cls_name = item["ground_truth_class"]
+        p = Path(item["image_path"])
+        if item.get("split") != "variant":
+            support_by_cls[cls_name] = p
+        query_pool_by_cls.setdefault(cls_name, []).append(p)
+
+    def _pick_query_img(cls_name: str, rng_obj: np.random.Generator) -> Image.Image:
+        candidates = query_pool_by_cls.get(cls_name) or [support_by_cls[cls_name]]
+        # Prefer variant image if multiple exist
+        variants_only = [p for p in candidates if "variants" in p.parts]
+        pool = variants_only if variants_only else candidates
+        chosen = pool[int(rng_obj.integers(0, len(pool)))]
+        return Image.open(chosen).convert("RGB")
+
+    good_support_img = Image.open(support_by_cls["good"]).convert("RGB")
     rng = np.random.default_rng(seed)
 
-    # Save 12 few-shot good reference images (with subtle microscope lighting variation)
     good_ref_paths: list[Path] = []
     for i in range(12):
-        ref_im = _apply_optical_jitter(good_img, rng)
+        ref_im = _apply_optical_jitter(good_support_img, rng)
         rp = good_ref_dir / f"good_ref_{i:02d}.png"
         ref_im.save(rp)
         good_ref_paths.append(rp)
@@ -215,40 +319,38 @@ def build_stage1a_validation_strip(
         perturbation = "clean"
 
         if bonder_id == "BONDER-01":
-            # Healthy machine: ~83% clean good, ~12% pad specular glare (false alarm test), ~5% random defect
             roll = rng.random()
             if roll < 0.80:
                 src_cls, verdict = "good", "OK"
-                im = _apply_optical_jitter(good_img, rng)
+                im = _apply_optical_jitter(_pick_query_img("good", rng), rng)
             elif roll < 0.93:
                 src_cls, verdict = "good", "OK"
                 perturbation = "pad_specular_glare"
-                im = _inject_pad_glare(good_img, rng)
+                im = _inject_pad_glare(good_support_img, rng)
             else:
                 src_cls, verdict = "missing_wire", "NG"
-                im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
 
         elif bonder_id == "BONDER-02":
-            # Capillary life exhaustion in second half of production run
             progress = idx / max(total_units - 1, 1)
             if progress >= 0.35:
                 regime = "capillary_wear_usg_drop"
                 roll = rng.random()
                 if roll < 0.42:
                     src_cls, verdict = "lifted_stitch", "NG"
-                    im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                    im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
                 elif roll < 0.65:
                     src_cls, verdict = "off_center_ball", "NG"
-                    im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                    im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
                 elif roll < 0.80:
                     src_cls, verdict = "lifted_ball", "NG"
-                    im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                    im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
                 else:
                     src_cls, verdict = "good", "OK"
-                    im = _apply_optical_jitter(good_img, rng)
+                    im = _apply_optical_jitter(_pick_query_img("good", rng), rng)
             else:
                 src_cls, verdict = "good", "OK"
-                im = _apply_optical_jitter(good_img, rng)
+                im = _apply_optical_jitter(_pick_query_img("good", rng), rng)
 
         else:  # BONDER-03
             progress = idx / max(total_units - 1, 1)
@@ -257,30 +359,30 @@ def build_stage1a_validation_strip(
                 roll = rng.random()
                 if roll < 0.32:
                     src_cls, verdict = "wire_sweep", "NG"
-                    im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                    im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
                 elif roll < 0.52:
                     src_cls, verdict = "sagging_loop", "NG"
-                    im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                    im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
                 elif roll < 0.68:
                     src_cls, verdict = "broken_wire", "NG"
-                    im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                    im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
                 elif roll < 0.84:
-                    # Unseen defect outside the 8 wire classes!
                     src_cls, verdict = "die_surface_contamination", "NG"
                     perturbation = "unseen_die_contamination"
-                    im = _inject_unseen_die_contamination(good_img, rng)
+                    im = _inject_unseen_die_contamination(good_support_img, rng)
                 else:
                     src_cls, verdict = "good", "OK"
-                    im = _apply_optical_jitter(good_img, rng)
+                    im = _apply_optical_jitter(_pick_query_img("good", rng), rng)
             else:
                 if rng.random() < 0.12:
                     src_cls, verdict = "wire_short", "NG"
-                    im = _apply_optical_jitter(Image.open(by_cls[src_cls]), rng)
+                    im = _apply_optical_jitter(_pick_query_img(src_cls, rng), rng)
                 else:
                     src_cls, verdict = "good", "OK"
-                    im = _apply_optical_jitter(good_img, rng)
+                    im = _apply_optical_jitter(_pick_query_img("good", rng), rng)
 
-        unit_img_path = out_root / f"{unit_id}.png"
+        rel_img = f"validation_strip_72/{unit_id}.png"
+        unit_img_path = ds_root / rel_img
         im.save(unit_img_path)
         units_manifest.append(
             {
@@ -289,6 +391,7 @@ def build_stage1a_validation_strip(
                 "bonder_id": bonder_id,
                 "regime": regime,
                 "perturbation_tag": perturbation,
+                "rel_image_path": rel_img,
                 "image_path": str(unit_img_path),
                 "image_name": unit_img_path.name,
                 "ground_truth_verdict": verdict,
@@ -296,7 +399,7 @@ def build_stage1a_validation_strip(
             }
         )
 
-    manifest_path = Path(output_dir) / "stage1a_strip_manifest.json"
+    manifest_path = ds_root / "stage1a_strip_manifest.json"
     manifest_path.write_text(
         json.dumps(units_manifest, indent=2, ensure_ascii=False), encoding="utf-8"
     )
