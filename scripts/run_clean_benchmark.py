@@ -108,13 +108,20 @@ def prepare_clean_aoi_splits(clean_root: Path) -> tuple[Path, list[Path], list[d
 
     good_train_imgs: list[Path] = []
     for img_p in sorted((ntust_dir / "train" / "images").glob("*")):
+        if img_p.name.startswith("."):
+            continue
         verdict, _ = _parse_gt(img_p)
         if verdict == "OK":
             good_train_imgs.append(img_p)
 
-    eval_imgs = sorted((ntust_dir / "valid" / "images").glob("*")) + sorted(
-        (ntust_dir / "test" / "images").glob("*")
-    )
+    eval_imgs = [
+        p
+        for p in (
+            sorted((ntust_dir / "valid" / "images").glob("*"))
+            + sorted((ntust_dir / "test" / "images").glob("*"))
+        )
+        if not p.name.startswith(".")
+    ]
     bonders = ("BONDER-01", "BONDER-02", "BONDER-03")
     eval_manifest: list[dict[str, Any]] = []
     for idx, img_p in enumerate(eval_imgs):
@@ -394,6 +401,10 @@ def execute_clean_track(
     datasets_root = workspace / "datasets"
     unpack_clean_roboflow_bundle_if_needed(datasets_root)
     clean_root = datasets_root / "roboflow_clean"
+    if clean_root.exists():
+        # Strip macOS AppleDouble `._*` resource fork files so Ultralytics/PIL never choke on them
+        for dot_file in clean_root.rglob("._*"):
+            dot_file.unlink(missing_ok=True)
     if not clean_root.exists():
         raise FileNotFoundError(
             f"Clean dataset folder {clean_root} missing. Ensure roboflow_clean_wirebond_bundle.tar.gz is in {datasets_root}."
