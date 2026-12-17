@@ -8,6 +8,7 @@ from .aoi_loader import (
     ensure_optical_aoi_samples,
     load_cached_support_samples,
     resolve_manifest_image_path,
+    unpack_clean_roboflow_bundle_if_needed,
     unpack_drive_dataset_bundle_if_needed,
 )
 from .telemetry_synth import synthesize_stage1a_telemetry

@@ -190,6 +190,24 @@ def load_cached_support_samples(dataset_dir: str | Path) -> list[dict[str, str]]
     return items
 
 
+CLEAN_ROBOFLOW_BUNDLE = "roboflow_clean_wirebond_bundle.tar.gz"
+
+
+def unpack_clean_roboflow_bundle_if_needed(datasets_root: str | Path) -> Path | None:
+    """If `roboflow_clean_wirebond_bundle.tar.gz` is in Drive `datasets/`, unpack once."""
+    root = Path(datasets_root)
+    clean_dir = root / "roboflow_clean"
+    bundle = root / CLEAN_ROBOFLOW_BUNDLE
+    if (clean_dir / "wire_xray_v1" / "data.yaml").exists():
+        return clean_dir
+    if bundle.exists():
+        print(f"[DriveData] Unpacking pre-uploaded clean Roboflow datasets: {bundle}")
+        with tarfile.open(bundle, "r:gz") as tar:
+            tar.extractall(path=root)
+        return clean_dir if clean_dir.exists() else None
+    return None
+
+
 def download_roboflow_wirebond_dataset(
     dataset_key: str,
     api_key: str,
@@ -197,7 +215,10 @@ def download_roboflow_wirebond_dataset(
     export_format: str = "yolov8",
     force: bool = False,
 ) -> Path:
-    """Download Roboflow Optical AOI (1A) or X-Ray (1B) dataset once and persist on Drive."""
+    """Download Roboflow Optical AOI (1A) or X-Ray (1B) dataset via lightweight REST + zipfile."""
+    import io
+    import zipfile
+
     if dataset_key not in ROBOFLOW_WIREBOND_DATASETS:
         raise KeyError(
             f"Unknown dataset_key={dataset_key!r}. Valid keys: {list(ROBOFLOW_WIREBOND_DATASETS)}"
@@ -207,18 +228,21 @@ def download_roboflow_wirebond_dataset(
         print(f"[DriveData] Reusing persisted Roboflow dataset on Drive: {dest}")
         return dest
 
-    try:
-        from roboflow import Roboflow  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise ImportError(
-            "Install `pip install roboflow` to pull Roboflow datasets."
-        ) from exc
-
     spec = ROBOFLOW_WIREBOND_DATASETS[dataset_key]
-    dest.mkdir(parents=True, exist_ok=True)
-    rf = Roboflow(api_key=api_key)
-    project = rf.workspace(spec["workspace"]).project(spec["project"])
-    project.version(spec["version"]).download(export_format, location=str(dest))
+    ws, proj, ver = spec["workspace"], spec["project"], spec["version"]
+    meta_url = f"https://api.roboflow.com/{ws}/{proj}/{ver}/{export_format}?api_key={api_key}"
+
+    with httpx.Client(follow_redirects=True, timeout=180.0) as client:
+        r = client.get(meta_url)
+        r.raise_for_status()
+        link = r.json().get("export", {}).get("link")
+        if not link:
+            raise RuntimeError(f"Roboflow export link missing for {dataset_key}: {r.text[:240]}")
+        zr = client.get(link)
+        zr.raise_for_status()
+        dest.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(io.BytesIO(zr.content)) as zf:
+            zf.extractall(dest)
     return dest
 
 

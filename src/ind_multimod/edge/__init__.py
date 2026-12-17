@@ -4,6 +4,7 @@ from .anomaly import AnomalyCheckOutput, TorchvisionPatchCoreChecker
 from .detector import (
     EdgeDetector,
     PyTorchFewShotPrototypeDetector,
+    PyTorchMultiLabelCamDetector,
     PyTorchYoloDetector,
     PyTorchYoloWorldDetector,
     ensure_all_pretrained_weights_on_drive,

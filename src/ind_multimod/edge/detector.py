@@ -22,6 +22,16 @@ from torchvision.ops import nms as torch_nms
 
 from ..schemas import DetectionBox, infer_pad_quadrant
 
+NON_DEFECT_CLASSES: frozenset[str] = frozenset(
+    {"good", "good wire", "good_wire", "normal", "ok", "pass"}
+)
+
+
+def canonicalize_defect_name(raw_name: str) -> str:
+    """Normalize dataset class names (e.g. 'wire sweep' -> 'wire_sweep', 'broken-wire' -> 'broken_wire')."""
+    return raw_name.strip().lower().replace(" ", "_").replace("-", "_")
+
+
 PRETRAINED_WEIGHT_URLS: dict[str, str] = {
     "resnet18-f37072fd.pth": "https://download.pytorch.org/models/resnet18-f37072fd.pth",
     "yolov8s-worldv2.pt": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s-worldv2.pt",
@@ -291,8 +301,15 @@ class PyTorchYoloDetector(EdgeDetector):
 
         results: list[DetectionBox] = []
         for box, sc, cls_i in zip(boxes_np, scores_np, clss_np):
-            cls_name = self.classes[int(cls_i)]
-            thr = float(self.class_thresholds.get(cls_name, default_threshold))
+            raw_cls_name = self.classes[int(cls_i)]
+            if raw_cls_name.strip().lower() in NON_DEFECT_CLASSES:
+                continue
+            cls_name = canonicalize_defect_name(raw_cls_name)
+            thr = float(
+                self.class_thresholds.get(
+                    cls_name, self.class_thresholds.get(raw_cls_name, default_threshold)
+                )
+            )
             if float(sc) < thr * candidate_floor_factor:
                 continue
             x0, y0, x1, y1 = (float(v) for v in box)
@@ -598,3 +615,182 @@ class PyTorchFewShotPrototypeDetector(EdgeDetector):
         # Normalize salient region above background floor (0.045) into [0, 1] pixel mask
         norm_mask = np.clip((up_diff - 0.045) / max(float(up_diff.max()) - 0.045, 0.10), 0.0, 1.0)
         return dets, norm_mask.astype(np.float32)
+
+
+class PyTorchMultiLabelCamDetector(EdgeDetector):
+    """Pure-PyTorch ResNet18 Multi-Label Classifier + Spatial CAM Localizer (.pt) for 842 X-Ray scans.
+
+    Because the public X-Ray Wire Bonding datasets (`wire_xray_v1` + `wire_xray_2_v4`) provide
+    rich 12-class multi-label chip annotations (`_classes.csv`) without bounding boxes, this model
+    learns multi-label defect classification at 512x512 and derives weakly-supervised pixel masks
+    and hotspot ROI boxes directly from `layer4` Class Activation Maps (CAM).
+    """
+
+    def __init__(
+        self,
+        checkpoint_pt: str | Path | None = None,
+        defect_classes: list[str] | tuple[str, ...] = (),
+        pretrained_backbone: bool = True,
+        pretrained_dir: str | Path | None = None,
+        input_size: int = 512,
+        device: str | None = None,
+    ) -> None:
+        self.device = select_torch_device(device)
+        self.size = input_size
+        self.name = "pytorch_resnet18_multilabel_cam"
+        self._pretrained_dir = pretrained_dir
+        self._pretrained_backbone = pretrained_backbone
+
+        self.classes = tuple(defect_classes)
+        self.class_thresholds: dict[str, float] = {c: 0.50 for c in self.classes}
+        self.backbone: nn.Module | None = None
+        self.head: nn.Linear | None = None
+        self._layer4_feat: torch.Tensor | None = None
+
+        if checkpoint_pt and Path(checkpoint_pt).exists():
+            self.load_pt(checkpoint_pt)
+        elif self.classes:
+            self._init_network(len(self.classes))
+
+    def _init_network(self, num_classes: int) -> None:
+        backbone = load_resnet18_backbone(
+            pretrained=self._pretrained_backbone,
+            device=self.device,
+            pretrained_dir=self._pretrained_dir,
+        )
+        # Unfreeze layer3, layer4 for fine-tuning on X-Ray wire-bond imagery
+        for name, param in backbone.named_parameters():
+            param.requires_grad_(name.startswith(("layer3", "layer4")))
+
+        def _hook(_mod, _inp, out: torch.Tensor) -> None:
+            self._layer4_feat = out
+
+        backbone.layer4.register_forward_hook(_hook)  # type: ignore[union-attr]
+        backbone.fc = nn.Identity()  # type: ignore[assignment]
+        self.backbone = backbone
+        self.head = nn.Linear(512, num_classes).to(self.device)
+
+    def save_pt(self, pt_path: str | Path) -> Path:
+        assert self.backbone is not None and self.head is not None
+        out = Path(pt_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "classes": self.classes,
+                "class_thresholds": self.class_thresholds,
+                "size": self.size,
+                "backbone_state": self.backbone.state_dict(),
+                "head_state": self.head.state_dict(),
+            },
+            out,
+        )
+        return out
+
+    def load_pt(self, pt_path: str | Path) -> None:
+        ckpt = torch.load(Path(pt_path), map_location="cpu", weights_only=True)
+        self.classes = tuple(ckpt["classes"])
+        self.class_thresholds = dict(ckpt["class_thresholds"])
+        self.size = int(ckpt["size"])
+        self._pretrained_backbone = False
+        self._init_network(len(self.classes))
+        assert self.backbone is not None and self.head is not None
+        self.backbone.load_state_dict(ckpt["backbone_state"])
+        self.head.load_state_dict(ckpt["head_state"])
+        self.backbone.to(self.device).eval()
+        self.head.to(self.device).eval()
+
+    @torch.no_grad()
+    def detect_with_mask(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.50,
+        candidate_floor_factor: float = 0.60,
+    ) -> tuple[list[DetectionBox], np.ndarray | None]:
+        assert self.backbone is not None and self.head is not None
+        self.backbone.eval()
+        self.head.eval()
+
+        rgb = to_rgb8(img)
+        orig_w, orig_h = rgb.size
+        x = pil_to_normalized_tensor(rgb, self.size, self.device)
+        pooled = self.backbone(x)  # (1, 512)
+        logits = self.head(pooled)[0]  # (C,)
+        probs = torch.sigmoid(logits).cpu().numpy()
+
+        fmap = self._layer4_feat  # (1, 512, Hf, Wf)
+        assert fmap is not None
+        _, _, hf, wf = fmap.shape
+        weights = self.head.weight.detach()  # (C, 512)
+
+        results: list[DetectionBox] = []
+        merged_mask = np.zeros((orig_h, orig_w), dtype=np.float32)
+
+        for cls_i, cls_name in enumerate(self.classes):
+            sc = float(probs[cls_i])
+            thr = float(self.class_thresholds.get(cls_name, default_threshold))
+            if sc < thr * candidate_floor_factor:
+                continue
+
+            # Compute class-specific spatial activation map (CAM)
+            cam = torch.einsum("c,chw->hw", weights[cls_i], fmap[0])
+            cam = F.relu(cam)
+            cam_max = float(cam.max().item())
+            if cam_max > 1e-6:
+                cam_norm = cam / cam_max
+            else:
+                cam_norm = torch.zeros_like(cam)
+
+            up_cam = (
+                F.interpolate(
+                    cam_norm.unsqueeze(0).unsqueeze(0),
+                    size=(orig_h, orig_w),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0, 0]
+                .cpu()
+                .numpy()
+            )
+            merged_mask = np.maximum(merged_mask, up_cam * sc)
+
+            hot = (cam_norm >= 0.55).cpu().numpy()
+            ys, xs = np.where(hot)
+            if len(xs) == 0:
+                pk = int(cam_norm.view(-1).argmax().item())
+                py, px = divmod(pk, wf)
+                xs, ys = np.array([px]), np.array([py])
+
+            x0 = max(0.0, (float(xs.min()) - 0.3) / wf * orig_w)
+            y0 = max(0.0, (float(ys.min()) - 0.3) / hf * orig_h)
+            x1 = min(float(orig_w), (float(xs.max()) + 1.3) / wf * orig_w)
+            y1 = min(float(orig_h), (float(ys.max()) + 1.3) / hf * orig_h)
+            norm_cx = ((x0 + x1) * 0.5) / max(float(orig_w), 1.0)
+            norm_cy = ((y0 + y1) * 0.5) / max(float(orig_h), 1.0)
+
+            results.append(
+                DetectionBox(
+                    cls=cls_name,
+                    score=round(sc, 4),
+                    threshold=round(thr, 4),
+                    box=(round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)),
+                    area_px=round(max(0.0, (x1 - x0) * (y1 - y0)), 1),
+                    quadrant=infer_pad_quadrant(norm_cx, norm_cy),
+                    threshold_ratio=round(sc / max(thr, 1e-6), 4),
+                )
+            )
+
+        results.sort(key=lambda d: d.threshold_ratio, reverse=True)
+        out_mask = merged_mask if merged_mask.max() > 0.05 else None
+        return results, out_mask
+
+    def detect(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.50,
+        candidate_floor_factor: float = 0.60,
+    ) -> list[DetectionBox]:
+        dets, _ = self.detect_with_mask(
+            img,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
+        return dets

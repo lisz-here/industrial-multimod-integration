@@ -21,6 +21,7 @@ dependencies = [
     "matplotlib>=3.7",
     "httpx>=0.25",
     "tabulate>=0.9",
+    "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]

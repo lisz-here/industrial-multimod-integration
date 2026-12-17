@@ -10,7 +10,11 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from ind_multimod.data import ROBOFLOW_WIREBOND_DATASETS, download_roboflow_wirebond_dataset
+from ind_multimod.data import (
+    ROBOFLOW_WIREBOND_DATASETS,
+    download_roboflow_wirebond_dataset,
+    unpack_clean_roboflow_bundle_if_needed,
+)
 from ind_multimod.vlm.reviewer import _load_env_file_if_exists
 
 
@@ -46,6 +50,8 @@ def main() -> None:
     args = parser.parse_args()
 
     api_key = resolve_roboflow_key(args.workspace)
+    if not args.force:
+        unpack_clean_roboflow_bundle_if_needed(args.workspace / "datasets")
     clean_root = args.workspace / "datasets" / "roboflow_clean"
     clean_root.mkdir(parents=True, exist_ok=True)
 

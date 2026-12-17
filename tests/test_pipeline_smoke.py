@@ -15,12 +15,14 @@ from ind_multimod.data.telemetry_synth import synthesize_stage1a_telemetry
 from ind_multimod.edge import (
     DebugVisualStore,
     PyTorchFewShotPrototypeDetector,
+    PyTorchMultiLabelCamDetector,
     SmartTriageConfig,
     SmartTriageRouter,
     TorchvisionPatchCoreChecker,
 )
 from ind_multimod.schemas import InspectionEvent
 from ind_multimod.vlm import HeuristicMockVLMProvider, WireBondVLMReviewer
+from ind_multimod.vlm.reviewer import build_micro_roi_vlm_view
 
 
 def _make_synthetic_wirebond_refs(ref_dir: Path) -> list[dict[str, str]]:
@@ -216,3 +218,20 @@ def test_end_to_end_pure_pytorch_pipeline(tmp_path: Path) -> None:
     briefing = engine.generate_diagnostic_briefing(bw.to_dict(), reports_dir)
     assert briefing.exists()
     assert "Wire Bonding" in briefing.read_text(encoding="utf-8")
+
+    # 5. Verify X-Ray Multi-Label Spatial CAM detector (.pt) & 22KB Micro-ROI VLM composite
+    cam_det = PyTorchMultiLabelCamDetector(
+        defect_classes=("wire_sweep", "wire_touch", "broken_ball_neck"),
+        pretrained_backbone=False,
+        input_size=160,
+        device="cpu",
+    )
+    sample_im = Image.open(strip_manifest[0]["image_path"]).convert("RGB")
+    cam_boxes, cam_mask = cam_det.detect_with_mask(sample_im, candidate_floor_factor=0.05)
+    assert isinstance(cam_boxes, list)
+    cam_pt = cam_det.save_pt(models_dir / "xray_cam.pt")
+    assert cam_pt.exists()
+
+    micro_bytes, micro_mime = build_micro_roi_vlm_view(sample_im, focus_norm_xy=(0.75, 0.25))
+    assert micro_mime == "image/jpeg"
+    assert 1000 < len(micro_bytes) < 80000
