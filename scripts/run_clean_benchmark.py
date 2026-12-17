@@ -94,14 +94,16 @@ def prepare_clean_aoi_splits(clean_root: Path) -> tuple[Path, list[Path], list[d
     def _parse_gt(img_p: Path) -> tuple[str, str]:
         lbl_p = img_p.parent.parent / "labels" / f"{img_p.stem}.txt"
         defect_hits: list[str] = []
-        if lbl_p.exists():
-            for line in lbl_p.read_text(encoding="utf-8").splitlines():
+        if lbl_p.exists() and not lbl_p.name.startswith("."):
+            for line in lbl_p.read_text(encoding="utf-8", errors="ignore").splitlines():
                 parts = line.strip().split()
-                if not parts:
+                if not parts or not parts[0].isdigit():
                     continue
-                cname = names[int(parts[0])]
-                if cname.strip().lower() not in NON_DEFECT_CLASSES:
-                    defect_hits.append(canonicalize_defect_name(cname))
+                cls_id = int(parts[0])
+                if 0 <= cls_id < len(names):
+                    cname = names[cls_id]
+                    if cname.strip().lower() not in NON_DEFECT_CLASSES:
+                        defect_hits.append(canonicalize_defect_name(cname))
         if defect_hits:
             return "NG", defect_hits[0]
         return "OK", "good"
@@ -252,6 +254,8 @@ def _read_xray_split_rows(
             df.columns = [c.strip() for c in df.columns]
             for _, r in df.iterrows():
                 fname = str(r["filename"]).strip()
+                if fname.startswith("."):
+                    continue
                 img_p = sp_dir / fname
                 if not img_p.exists():
                     continue
@@ -339,7 +343,7 @@ def ensure_trained_xray_cam_detector(
         )
         assert det.backbone is not None and det.head is not None
         ds = _XRayMultiLabelDataset(train_pairs, size=imgsz)
-        loader = DataLoader(ds, batch_size=24, shuffle=True, num_workers=2)
+        loader = DataLoader(ds, batch_size=24, shuffle=True, num_workers=0)
 
         # Compute positive class weights to handle class imbalance cleanly
         pos_counts = np.stack([p[1] for p in train_pairs], axis=0).sum(axis=0)
@@ -402,9 +406,13 @@ def execute_clean_track(
     unpack_clean_roboflow_bundle_if_needed(datasets_root)
     clean_root = datasets_root / "roboflow_clean"
     if clean_root.exists():
-        # Strip macOS AppleDouble `._*` resource fork files so Ultralytics/PIL never choke on them
-        for dot_file in clean_root.rglob("._*"):
-            dot_file.unlink(missing_ok=True)
+        # Strip macOS AppleDouble `._*` and `.DS_Store` metadata files so Ultralytics/PIL/UTF-8 never choke
+        for pattern in ("._*", ".DS_Store"):
+            for dot_path in list(clean_root.rglob(pattern)):
+                if dot_path.is_dir():
+                    shutil.rmtree(dot_path, ignore_errors=True)
+                elif dot_path.exists():
+                    dot_path.unlink(missing_ok=True)
     if not clean_root.exists():
         raise FileNotFoundError(
             f"Clean dataset folder {clean_root} missing. Ensure roboflow_clean_wirebond_bundle.tar.gz is in {datasets_root}."
