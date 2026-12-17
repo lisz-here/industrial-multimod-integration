@@ -17,7 +17,11 @@ import torch.nn.functional as F
 from torchvision import models
 
 from ..schemas import PadQuadrant, infer_pad_quadrant
-from .detector import pil_to_normalized_tensor, select_torch_device
+from .detector import (
+    load_resnet18_backbone,
+    pil_to_normalized_tensor,
+    select_torch_device,
+)
 
 
 @dataclass
@@ -62,21 +66,21 @@ class TorchvisionPatchCoreChecker:
         self,
         bank_pt_path: str | Path | None = None,
         pretrained_backbone: bool = True,
+        pretrained_dir: str | Path | None = None,
         input_size: int = 320,
         device: str | None = None,
     ) -> None:
         self.device = select_torch_device(device)
         self.size = input_size
-
-        weights = models.ResNet18_Weights.DEFAULT if pretrained_backbone else None
-        backbone = models.resnet18(weights=weights).to(self.device).eval()
-        for param in backbone.parameters():
-            param.requires_grad_(False)
-        self.backbone = backbone
+        self.backbone = load_resnet18_backbone(
+            pretrained=pretrained_backbone,
+            device=self.device,
+            pretrained_dir=pretrained_dir,
+        )
 
         self._feats: dict[str, torch.Tensor] = {}
-        self.backbone.layer2.register_forward_hook(self._make_hook("layer2"))
-        self.backbone.layer3.register_forward_hook(self._make_hook("layer3"))
+        self.backbone.layer2.register_forward_hook(self._make_hook("layer2"))  # type: ignore[union-attr]
+        self.backbone.layer3.register_forward_hook(self._make_hook("layer3"))  # type: ignore[union-attr]
 
         self.bank: torch.Tensor | None = None
         self.threshold: float = 0.0

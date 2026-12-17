@@ -38,15 +38,24 @@ def build_detector(
     yolo_weights: str,
     pretrained_backbone: bool = True,
 ) -> EdgeDetector:
+    pretrained_dir = models_dir / "pretrained"
     if mode == "fewshot":
         ckpt = models_dir / "fewshot_prototype_detector.pt"
         return PyTorchFewShotPrototypeDetector(
-            checkpoint_pt=ckpt, pretrained_backbone=pretrained_backbone
+            checkpoint_pt=ckpt,
+            pretrained_backbone=pretrained_backbone,
+            pretrained_dir=pretrained_dir,
         )
     if mode == "yolo-world":
-        return PyTorchYoloWorldDetector(weights_pt=yolo_weights or "yolov8s-worldv2.pt")
+        return PyTorchYoloWorldDetector(
+            weights_pt=yolo_weights or "yolov8s-worldv2.pt",
+            pretrained_dir=pretrained_dir,
+        )
     if mode == "yolo":
-        return PyTorchYoloDetector(weights_pt=yolo_weights or "yolo11n.pt")
+        return PyTorchYoloDetector(
+            weights_pt=yolo_weights or "yolo11n.pt",
+            pretrained_dir=pretrained_dir,
+        )
     raise ValueError(f"Unsupported detector mode: {mode}")
 
 
@@ -75,6 +84,7 @@ def run_step02(
     patchcore = TorchvisionPatchCoreChecker(
         bank_pt_path=models_dir / "patchcore_good_bank.pt",
         pretrained_backbone=pretrained_backbone,
+        pretrained_dir=models_dir / "pretrained",
     )
     router = SmartTriageRouter(
         SmartTriageConfig(low_ratio_alpha=alpha, high_ratio_beta=beta)

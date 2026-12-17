@@ -6,6 +6,7 @@ from .detector import (
     PyTorchFewShotPrototypeDetector,
     PyTorchYoloDetector,
     PyTorchYoloWorldDetector,
+    ensure_all_pretrained_weights_on_drive,
 )
 from .triage import SmartTriageConfig, SmartTriageRouter, TriageOutcome
 

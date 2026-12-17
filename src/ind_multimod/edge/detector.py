@@ -1,28 +1,32 @@
-"""Pure-PyTorch (.pt) EdgeDetector implementations for Phase 1A (Optical AOI) & Phase 1B (X-Ray).
+"""Pure-PyTorch (.pt) EdgeDetector implementations with persistent Google Drive weight caching.
 
-Provides three native PyTorch options sharing one unified `EdgeDetector` contract:
-1. `PyTorchYoloDetector`: Wraps Ultralytics YOLO `.pt` checkpoints (supports overlapping 640x640
-   tiling + `torchvision.ops.nms` for high-resolution microscope and X-Ray imagery).
-2. `PyTorchYoloWorldDetector`: Zero-shot open-vocabulary PyTorch `YOLOWorld` (`.pt`) pre-mapped
-   to semiconductor wire-bond defect prompts.
-3. `PyTorchFewShotPrototypeDetector`: Native `torch + torchvision.models.resnet18` Few-shot
-   feature prototype detector (`.pt`), ideal for rapid Optical AOI algorithm validation when
-   only a few reference defect images per class are available.
+All pretrained weights (`resnet18-f37072fd.pth`, `yolov8s-worldv2.pt`, `yolo11n.pt`) are
+stored in and loaded directly from `<workspace>/models/pretrained/` on Google Drive so
+Colab VM restarts never trigger redundant downloads.
 """
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import os
 from pathlib import Path
 
+import httpx
 import numpy as np
 from PIL import Image
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models
 from torchvision.ops import nms as torch_nms
 
 from ..schemas import DetectionBox, infer_pad_quadrant
+
+PRETRAINED_WEIGHT_URLS: dict[str, str] = {
+    "resnet18-f37072fd.pth": "https://download.pytorch.org/models/resnet18-f37072fd.pth",
+    "yolov8s-worldv2.pt": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8s-worldv2.pt",
+    "yolo11n.pt": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt",
+}
 
 
 def select_torch_device(preferred: str | None = None) -> torch.device:
@@ -34,6 +38,77 @@ def select_torch_device(preferred: str | None = None) -> torch.device:
     if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         return torch.device("mps")
     return torch.device("cpu")
+
+
+def ensure_drive_weight_file(filename: str, pretrained_dir: str | Path) -> Path:
+    """Ensure a pretrained weight file exists in Drive `models/pretrained/`; download once if absent."""
+    p_dir = Path(pretrained_dir)
+    p_dir.mkdir(parents=True, exist_ok=True)
+    target = p_dir / filename
+    if target.exists() and target.stat().st_size > 1024:
+        return target
+
+    if filename not in PRETRAINED_WEIGHT_URLS:
+        return target
+
+    url = PRETRAINED_WEIGHT_URLS[filename]
+    print(f"[DriveCache] Downloading {filename} once to Drive -> {target}")
+    tmp = target.with_suffix(target.suffix + ".part")
+    with httpx.Client(follow_redirects=True, timeout=180.0) as client:
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            with tmp.open("wb") as fh:
+                for chunk in resp.iter_bytes(chunk_size=131072):
+                    fh.write(chunk)
+    tmp.rename(target)
+    return target
+
+
+def ensure_all_pretrained_weights_on_drive(
+    models_dir: str | Path, include_ultralytics: bool = True
+) -> dict[str, Path]:
+    """Pre-populate Drive `models/pretrained/` with ResNet18 and YOLO/YOLO-World `.pt` weights."""
+    pretrained_dir = Path(models_dir) / "pretrained"
+    names = ["resnet18-f37072fd.pth"]
+    if include_ultralytics:
+        names.extend(["yolov8s-worldv2.pt", "yolo11n.pt"])
+    return {name: ensure_drive_weight_file(name, pretrained_dir) for name in names}
+
+
+def load_resnet18_backbone(
+    pretrained: bool,
+    device: torch.device,
+    pretrained_dir: str | Path | None = None,
+) -> nn.Module:
+    """Load ResNet18 directly from Google Drive `models/pretrained/resnet18-f37072fd.pth`."""
+    if not pretrained:
+        backbone = models.resnet18(weights=None)
+    elif pretrained_dir is not None:
+        ckpt_file = ensure_drive_weight_file("resnet18-f37072fd.pth", pretrained_dir)
+        backbone = models.resnet18(weights=None)
+        state = torch.load(ckpt_file, map_location="cpu", weights_only=True)
+        backbone.load_state_dict(state)
+    else:
+        backbone = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
+
+    backbone = backbone.to(device).eval()
+    for param in backbone.parameters():
+        param.requires_grad_(False)
+    return backbone
+
+
+def resolve_yolo_weight_path(
+    weights_pt: str | Path, pretrained_dir: str | Path | None
+) -> Path:
+    """Resolve bare YOLO weight filenames into persistent Drive `models/pretrained/`."""
+    w_path = Path(weights_pt)
+    if w_path.exists():
+        return w_path
+    if pretrained_dir is not None and not w_path.is_absolute() and len(w_path.parts) == 1:
+        p_dir = Path(pretrained_dir)
+        os.environ.setdefault("YOLO_CONFIG_DIR", str(p_dir / "ultralytics_cfg"))
+        return ensure_drive_weight_file(w_path.name, p_dir)
+    return w_path
 
 
 def to_rgb8(img: Image.Image) -> Image.Image:
@@ -48,7 +123,9 @@ def to_rgb8(img: Image.Image) -> Image.Image:
     return img.convert("RGB")
 
 
-def pil_to_normalized_tensor(img: Image.Image, size: int, device: torch.device) -> torch.Tensor:
+def pil_to_normalized_tensor(
+    img: Image.Image, size: int, device: torch.device
+) -> torch.Tensor:
     """Convert PIL image to ImageNet-normalized (1, 3, size, size) float32 torch.Tensor."""
     rgb = to_rgb8(img).resize((size, size), Image.BILINEAR)
     arr = np.asarray(rgb, dtype=np.float32) / 255.0
@@ -93,11 +170,12 @@ class EdgeDetector(ABC):
 
 
 class PyTorchYoloDetector(EdgeDetector):
-    """Native PyTorch Ultralytics YOLO (.pt) detector with optional overlapping tiling & Torch NMS."""
+    """Native PyTorch Ultralytics YOLO (.pt) detector backed by persistent Drive weight cache."""
 
     def __init__(
         self,
         weights_pt: str | Path = "yolo11n.pt",
+        pretrained_dir: str | Path | None = None,
         class_thresholds: dict[str, float] | None = None,
         enable_tiling: bool = True,
         tile_size: int = 640,
@@ -108,8 +186,9 @@ class PyTorchYoloDetector(EdgeDetector):
         from ultralytics import YOLO
 
         self.device = select_torch_device(device)
-        self.model = YOLO(str(weights_pt))
-        self.name = Path(weights_pt).stem
+        resolved_pt = resolve_yolo_weight_path(weights_pt, pretrained_dir)
+        self.model = YOLO(str(resolved_pt))
+        self.name = resolved_pt.stem
         names_map: dict[int, str] = self.model.names
         self.classes = tuple(names_map[i] for i in sorted(names_map))
         self.class_thresholds = class_thresholds or {}
@@ -118,7 +197,9 @@ class PyTorchYoloDetector(EdgeDetector):
         self.tile_stride = tile_stride
         self.nms_iou = nms_iou
 
-    def _predict_single(self, crop: Image.Image, conf_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _predict_single(
+        self, crop: Image.Image, conf_floor: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         preds = self.model.predict(
             crop,
             conf=max(0.03, conf_floor),
@@ -154,7 +235,14 @@ class PyTorchYoloDetector(EdgeDetector):
             offs = tile_offsets(orig_w, orig_h, self.tile_size, self.tile_stride)
             all_b, all_s, all_c = [], [], []
             for ox, oy in offs:
-                crop = rgb.crop((ox, oy, min(orig_w, ox + self.tile_size), min(orig_h, oy + self.tile_size)))
+                crop = rgb.crop(
+                    (
+                        ox,
+                        oy,
+                        min(orig_w, ox + self.tile_size),
+                        min(orig_h, oy + self.tile_size),
+                    )
+                )
                 b, s, c = self._predict_single(crop, conf_floor)
                 if len(b) > 0:
                     b[:, [0, 2]] += ox
@@ -167,7 +255,6 @@ class PyTorchYoloDetector(EdgeDetector):
             boxes_t = torch.from_numpy(np.concatenate(all_b, axis=0))
             scores_t = torch.from_numpy(np.concatenate(all_s, axis=0))
             clss_t = torch.from_numpy(np.concatenate(all_c, axis=0))
-            # Class-offset boxes for per-class torchvision.ops.nms
             max_coord = float(max(orig_w, orig_h)) + 100.0
             offsets_t = clss_t.to(boxes_t.dtype).unsqueeze(1) * max_coord
             keep = torch_nms(boxes_t + offsets_t, scores_t, self.nms_iou)
@@ -200,7 +287,7 @@ class PyTorchYoloDetector(EdgeDetector):
 
 
 class PyTorchYoloWorldDetector(PyTorchYoloDetector):
-    """Zero-shot open-vocabulary PyTorch YOLO-World (.pt) configured for Wire Bonding prompts."""
+    """Zero-shot open-vocabulary PyTorch YOLO-World (.pt) backed by Drive weight cache."""
 
     WIREBOND_PROMPTS: dict[str, str] = {
         "broken gold bond wire": "broken_wire",
@@ -216,16 +303,18 @@ class PyTorchYoloWorldDetector(PyTorchYoloDetector):
     def __init__(
         self,
         weights_pt: str | Path = "yolov8s-worldv2.pt",
+        pretrained_dir: str | Path | None = None,
         class_thresholds: dict[str, float] | None = None,
         device: str | None = None,
     ) -> None:
         from ultralytics import YOLOWorld
 
         self.device = select_torch_device(device)
-        self.model = YOLOWorld(str(weights_pt))
+        resolved_pt = resolve_yolo_weight_path(weights_pt, pretrained_dir)
+        self.model = YOLOWorld(str(resolved_pt))
         prompt_list = list(self.WIREBOND_PROMPTS.keys())
         self.model.set_classes(prompt_list)
-        self.name = Path(weights_pt).stem
+        self.name = resolved_pt.stem
         self.classes = tuple(self.WIREBOND_PROMPTS[p] for p in prompt_list)
         self.class_thresholds = class_thresholds or {c: 0.25 for c in self.classes}
         self.enable_tiling = False
@@ -235,39 +324,34 @@ class PyTorchYoloWorldDetector(PyTorchYoloDetector):
 
 
 class PyTorchFewShotPrototypeDetector(EdgeDetector):
-    """Pure-PyTorch ResNet18 Few-shot Feature Prototype Detector (.pt) for rapid AOI validation.
-
-    Extracts intermediate spatial feature maps (`layer2 + layer3`, 384-d) via PyTorch hooks,
-    learns L2-normalized class prototypes + spatial defect localization from a handful of
-    reference defect & good images, and saves/loads pure `.pt` checkpoints via `torch.save`.
-    """
+    """Pure-PyTorch ResNet18 Few-shot Feature Prototype Detector (.pt) backed by Drive cache."""
 
     def __init__(
         self,
         checkpoint_pt: str | Path | None = None,
         pretrained_backbone: bool = True,
+        pretrained_dir: str | Path | None = None,
         input_size: int = 320,
         device: str | None = None,
     ) -> None:
         self.device = select_torch_device(device)
         self.size = input_size
         self.name = "pytorch_resnet18_fewshot_prototype"
-
-        weights = models.ResNet18_Weights.DEFAULT if pretrained_backbone else None
-        backbone = models.resnet18(weights=weights).to(self.device).eval()
-        for param in backbone.parameters():
-            param.requires_grad_(False)
-        self.backbone = backbone
+        self.backbone = load_resnet18_backbone(
+            pretrained=pretrained_backbone,
+            device=self.device,
+            pretrained_dir=pretrained_dir,
+        )
 
         self._feats: dict[str, torch.Tensor] = {}
-        self.backbone.layer2.register_forward_hook(self._make_hook("layer2"))
-        self.backbone.layer3.register_forward_hook(self._make_hook("layer3"))
+        self.backbone.layer2.register_forward_hook(self._make_hook("layer2"))  # type: ignore[union-attr]
+        self.backbone.layer3.register_forward_hook(self._make_hook("layer3"))  # type: ignore[union-attr]
 
         self.classes: tuple[str, ...] = ()
         self.class_thresholds: dict[str, float] = {}
-        self.defect_prototypes: torch.Tensor | None = None  # (C, 384)
-        self.good_global_proto: torch.Tensor | None = None  # (1, 384)
-        self.good_spatial_proto: torch.Tensor | None = None  # (H, W, 384)
+        self.defect_prototypes: torch.Tensor | None = None
+        self.good_global_proto: torch.Tensor | None = None
+        self.good_spatial_proto: torch.Tensor | None = None
 
         if checkpoint_pt and Path(checkpoint_pt).exists():
             self.load_pt(checkpoint_pt)
@@ -280,13 +364,14 @@ class PyTorchFewShotPrototypeDetector(EdgeDetector):
 
     @torch.no_grad()
     def extract_feature_map(self, img: Image.Image) -> torch.Tensor:
-        """Return L2-normalized (H_grid, W_grid, 384) torch.Tensor on self.device."""
         x = pil_to_normalized_tensor(img, self.size, self.device)
         _ = self.backbone(x)
         f2 = F.avg_pool2d(self._feats["layer2"], kernel_size=3, stride=1, padding=1)
         f3 = F.avg_pool2d(self._feats["layer3"], kernel_size=3, stride=1, padding=1)
-        f3_up = F.interpolate(f3, size=f2.shape[-2:], mode="bilinear", align_corners=False)
-        cat = torch.cat([f2, f3_up], dim=1)[0]  # (384, H, W)
+        f3_up = F.interpolate(
+            f3, size=f2.shape[-2:], mode="bilinear", align_corners=False
+        )
+        cat = torch.cat([f2, f3_up], dim=1)[0]
         grid = cat.permute(1, 2, 0).contiguous()
         return F.normalize(grid, p=2, dim=-1)
 
@@ -297,11 +382,14 @@ class PyTorchFewShotPrototypeDetector(EdgeDetector):
         defect_examples: dict[str, list[Image.Image]],
         base_threshold: float = 0.68,
     ) -> None:
-        """Fit Few-shot class prototypes in pure PyTorch from good & labeled defect examples."""
-        good_maps = torch.stack([self.extract_feature_map(im) for im in good_images], dim=0)
+        good_maps = torch.stack(
+            [self.extract_feature_map(im) for im in good_images], dim=0
+        )
         self.good_spatial_proto = F.normalize(good_maps.mean(dim=0), p=2, dim=-1)
         good_vecs = F.normalize(good_maps.mean(dim=(1, 2)), p=2, dim=-1)
-        self.good_global_proto = F.normalize(good_vecs.mean(dim=0, keepdim=True), p=2, dim=-1)
+        self.good_global_proto = F.normalize(
+            good_vecs.mean(dim=0, keepdim=True), p=2, dim=-1
+        )
 
         cls_names: list[str] = []
         cls_vecs: list[torch.Tensor] = []
@@ -309,7 +397,6 @@ class PyTorchFewShotPrototypeDetector(EdgeDetector):
             if not imgs or cls_name == "good":
                 continue
             d_maps = torch.stack([self.extract_feature_map(im) for im in imgs], dim=0)
-            # Focus prototype on spatial regions differing most from the normal good layout
             diff_mag = 1.0 - (d_maps * self.good_spatial_proto.unsqueeze(0)).sum(dim=-1)
             weights = F.softmax(diff_mag.view(len(imgs), -1) * 12.0, dim=-1).view(
                 len(imgs), d_maps.shape[1], d_maps.shape[2], 1
@@ -367,30 +454,27 @@ class PyTorchFewShotPrototypeDetector(EdgeDetector):
 
         rgb = to_rgb8(img)
         orig_w, orig_h = rgb.size
-        fmap = self.extract_feature_map(rgb)  # (H, W, 384)
+        fmap = self.extract_feature_map(rgb)
         gh, gw, _ = fmap.shape
 
-        # Spatial deviation map relative to good layout
-        diff_map = 1.0 - (fmap * self.good_spatial_proto).sum(dim=-1)  # (H, W)
+        diff_map = 1.0 - (fmap * self.good_spatial_proto).sum(dim=-1)
         max_diff = float(diff_map.max().item())
         if max_diff < 0.045:
             return []
 
         weights = F.softmax(diff_map.view(-1) * 12.0, dim=-1).view(gh, gw, 1)
-        query_vec = F.normalize((fmap * weights).sum(dim=(0, 1)), p=2, dim=-1)  # (384,)
+        query_vec = F.normalize((fmap * weights).sum(dim=(0, 1)), p=2, dim=-1)
 
-        defect_sims = torch.mv(self.defect_prototypes, query_vec)  # (C,)
+        defect_sims = torch.mv(self.defect_prototypes, query_vec)
         best_idx = int(defect_sims.argmax().item())
         best_cls = self.classes[best_idx]
         best_sim = float(defect_sims[best_idx].item())
 
-        # Combine prototype cosine similarity and spatial abnormality into calibrated confidence
         raw_conf = float(np.clip(best_sim * min(1.0, max_diff / 0.14), 0.0, 0.99))
         thr = float(self.class_thresholds.get(best_cls, default_threshold))
         if raw_conf < thr * candidate_floor_factor:
             return []
 
-        # Localize bounding box around top-scoring spatial deviation region
         hot_mask = (diff_map >= max(max_diff * 0.62, 0.05)).cpu().numpy()
         ys, xs = np.where(hot_mask)
         if len(xs) == 0:

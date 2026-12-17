@@ -19,7 +19,11 @@ from ind_multimod.data import (
     ensure_optical_aoi_samples,
     synthesize_stage1a_telemetry,
 )
-from ind_multimod.edge import PyTorchFewShotPrototypeDetector, TorchvisionPatchCoreChecker
+from ind_multimod.edge import (
+    PyTorchFewShotPrototypeDetector,
+    TorchvisionPatchCoreChecker,
+    ensure_all_pretrained_weights_on_drive,
+)
 
 
 def default_workspace() -> Path:
@@ -68,10 +72,22 @@ def run_step01(
         f"[Step 01] Generated Wire Bonder telemetry table ({len(telem_df)} rows) -> {telemetry_path}"
     )
 
+    pretrained_dir = models_dir / "pretrained"
+    if pretrained_backbone:
+        cached = ensure_all_pretrained_weights_on_drive(
+            models_dir, include_ultralytics=True
+        )
+        print(
+            f"[Step 01] Pretrained weights persisted in Drive: {[p.name for p in cached.values()]}"
+        )
+
     good_imgs = [Image.open(p).convert("RGB") for p in good_ref_paths]
 
     print("[Step 01] Fitting pure-PyTorch ResNet18 PatchCore few-shot memory bank (.pt)...")
-    patchcore = TorchvisionPatchCoreChecker(pretrained_backbone=pretrained_backbone)
+    patchcore = TorchvisionPatchCoreChecker(
+        pretrained_backbone=pretrained_backbone,
+        pretrained_dir=pretrained_dir,
+    )
     anom_thr = patchcore.fit_good_images(good_imgs, coreset_size=1000, safety_margin=1.22)
     bank_pt = patchcore.save_bank_pt(models_dir / "patchcore_good_bank.pt")
     print(f"[Step 01] Saved PatchCore memory bank -> {bank_pt} (calibrated thr={anom_thr:.4f})")
@@ -85,7 +101,10 @@ def run_step01(
                 Image.open(item["image_path"]).convert("RGB")
             )
 
-    proto_det = PyTorchFewShotPrototypeDetector(pretrained_backbone=pretrained_backbone)
+    proto_det = PyTorchFewShotPrototypeDetector(
+        pretrained_backbone=pretrained_backbone,
+        pretrained_dir=pretrained_dir,
+    )
     proto_det.fit_support_set(good_images=good_imgs, defect_examples=defect_examples)
     proto_pt = proto_det.save_pt(models_dir / "fewshot_prototype_detector.pt")
     print(f"[Step 01] Saved PyTorch Few-shot detector -> {proto_pt}")
