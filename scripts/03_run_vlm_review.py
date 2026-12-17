@@ -24,7 +24,11 @@ def default_workspace() -> Path:
     return Path("./local_workspace")
 
 
-def run_step03(workspace: Path, workers: int = 3) -> None:
+def run_step03(
+    workspace: Path,
+    workers: int = 3,
+    vlm_upload_mode: str = "micro_roi",
+) -> None:
     bus = DriveFileBus(workspace / "triage_bus")
     events_df = bus.load_events_df()
     telemetry_df = pd.read_parquet(workspace / "datasets" / "telemetry_stage1a.parquet")
@@ -40,7 +44,7 @@ def run_step03(workspace: Path, workers: int = 3) -> None:
     total = len(uncertain_df)
     print(
         f"[Step 03] VLM Provider: {provider.provider_name} | "
-        f"Reviewing {total} UNCERTAIN packages (workers={workers}, JPEG-1024px upload optimization)..."
+        f"Reviewing {total} UNCERTAIN packages (workers={workers}, upload_mode={vlm_upload_mode})..."
     )
 
     tasks: list[tuple[str, str, dict, pd.Series]] = []
@@ -49,10 +53,25 @@ def run_step03(workspace: Path, workers: int = 3) -> None:
         img_path = row["uncertain_raw_path"] or row["uncertain_overlay_path"]
         if not img_path or not Path(img_path).exists():
             continue
+        import json as _json
+
+        dets = _json.loads(row["detections_json"]) if row.get("detections_json") else []
+        top_box = dets[0]["box"] if dets else None
+        q_to_xy = {
+            "NW": (0.25, 0.25),
+            "NE": (0.75, 0.25),
+            "SW": (0.25, 0.75),
+            "SE": (0.75, 0.75),
+            "CENTER": (0.50, 0.50),
+        }
+        focus_xy = q_to_xy.get(str(row.get("anomaly_peak_quadrant", "CENTER")), (0.5, 0.5))
         context = {
             "unit_id": uid,
             "station_type": row["station_type"],
             "bonder_id": row["bonder_id"],
+            "vlm_upload_mode": vlm_upload_mode,
+            "focus_box": top_box,
+            "focus_norm_xy": focus_xy,
             "triage_reason": row["triage_reason"],
             "top_defect_class": row["top_defect_class"],
             "top_defect_score": float(row["top_defect_score"]),
@@ -116,8 +135,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run Cloud VLM review on uncertain units.")
     parser.add_argument("--workspace", type=Path, default=default_workspace())
     parser.add_argument("--workers", type=int, default=3)
+    parser.add_argument(
+        "--vlm-upload-mode",
+        choices=["micro_roi", "full_1024"],
+        default="micro_roi",
+        help="Production `micro_roi` (~22KB global+1:1 crop) vs `full_1024` full-frame JPEG.",
+    )
     args = parser.parse_args()
-    run_step03(workspace=args.workspace, workers=args.workers)
+    run_step03(
+        workspace=args.workspace,
+        workers=args.workers,
+        vlm_upload_mode=args.vlm_upload_mode,
+    )
 
 
 if __name__ == "__main__":

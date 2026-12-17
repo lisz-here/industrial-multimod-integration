@@ -38,18 +38,76 @@ def _load_env_file_if_exists(env_path: Path) -> dict[str, str]:
     return loaded
 
 
+def build_micro_roi_vlm_view(
+    raw_img: Image.Image,
+    focus_norm_xy: tuple[float, float] = (0.5, 0.5),
+    focus_box: tuple[float, float, float, float] | None = None,
+    crop_size: int = 288,
+) -> tuple[bytes, str]:
+    """Compose a production-realistic `[Global Low-Res Context | 1:1 Native Micro-ROI Crop]` JPEG (~22 KB).
+
+    Instead of streaming multi-megabyte full frames from the production line, the edge node sends:
+    - Left (288x288): Downsampled global chip overview with a small yellow box marking the ROI location;
+    - Right (288x288): 1:1 native-pixel micro-crop around the suspicious bond pad / wire segment.
+    """
+    rgb = raw_img.convert("RGB")
+    w, h = rgb.size
+
+    if focus_box is not None:
+        bx0, by0, bx1, by1 = focus_box
+        cx = int(round((bx0 + bx1) * 0.5))
+        cy = int(round((by0 + by1) * 0.5))
+        span = max(crop_size, int(round(max(bx1 - bx0, by1 - by0) * 1.45)))
+    else:
+        cx = int(round(focus_norm_xy[0] * w))
+        cy = int(round(focus_norm_xy[1] * h))
+        span = crop_size
+
+    span = min(span, max(w, h))
+    half = span // 2
+    x0 = max(0, min(w - span, cx - half))
+    y0 = max(0, min(h - span, cy - half))
+    x1 = min(w, x0 + span)
+    y1 = min(h, y0 + span)
+
+    micro_crop = rgb.crop((x0, y0, x1, y1)).resize((crop_size, crop_size), Image.LANCZOS)
+
+    overview = rgb.resize((crop_size, crop_size), Image.BILINEAR)
+    from PIL import ImageDraw
+
+    draw = ImageDraw.Draw(overview)
+    sx, sy = crop_size / max(float(w), 1.0), crop_size / max(float(h), 1.0)
+    draw.rectangle(
+        [x0 * sx, y0 * sy, x1 * sx, y1 * sy],
+        outline=(255, 230, 0),
+        width=3,
+    )
+
+    composite = Image.new("RGB", (crop_size * 2 + 6, crop_size), color=(24, 26, 32))
+    composite.paste(overview, (0, 0))
+    composite.paste(micro_crop, (crop_size + 6, 0))
+
+    buf = io.BytesIO()
+    composite.save(buf, format="JPEG", quality=85, optimize=True)
+    return buf.getvalue(), "image/jpeg"
+
+
 def compress_image_for_vlm_upload(
     image_bytes: bytes,
     max_side: int = 1024,
     jpeg_quality: int = 85,
+    context: dict[str, Any] | None = None,
 ) -> tuple[bytes, str]:
-    """Compress high-res lossless PNG (2-4 MB) into compact ~70 KB JPEG for fast cross-region upload.
-
-    Colab VMs run in US/overseas data centers while API gateways like `mapi.szsuanli.com`
-    sit across trans-Pacific links; shrinking multi-MB base64 bodies prevents TCP WriteTimeout
-    without losing wire-bond visual detail needed by VLMs.
-    """
+    """Prepare VLM image payload (`micro_roi` 22KB production mode or `full_1024` overview mode)."""
     im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    if context and context.get("vlm_upload_mode") == "micro_roi":
+        fbox = context.get("focus_box")
+        fxy = tuple(context.get("focus_norm_xy") or (0.5, 0.5))
+        return build_micro_roi_vlm_view(
+            im,
+            focus_norm_xy=(float(fxy[0]), float(fxy[1])),
+            focus_box=tuple(float(v) for v in fbox) if fbox else None,
+        )
     w, h = im.size
     if max(w, h) > max_side:
         scale = max_side / float(max(w, h))
@@ -184,7 +242,10 @@ class OpenAICompatibleVLMProvider(VLMProvider):
         self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
     ) -> dict[str, Any]:
         compact_bytes, compact_mime = compress_image_for_vlm_upload(
-            image_bytes, max_side=self.max_image_side, jpeg_quality=85
+            image_bytes,
+            max_side=self.max_image_side,
+            jpeg_quality=85,
+            context=context,
         )
         b64 = base64.b64encode(compact_bytes).decode("ascii")
         payload = {
