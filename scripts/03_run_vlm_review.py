@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Step 03: Cloud VLM Zero-shot semantic review on UNCERTAIN edge packages."""
+"""Step 03: Concurrent Cloud VLM Zero-shot semantic review on UNCERTAIN edge packages."""
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import sys
 
@@ -22,7 +23,7 @@ def default_workspace() -> Path:
     return Path("./local_workspace")
 
 
-def run_step03(workspace: Path) -> None:
+def run_step03(workspace: Path, workers: int = 3) -> None:
     bus = DriveFileBus(workspace / "triage_bus")
     events_df = bus.load_events_df()
     telemetry_df = pd.read_parquet(workspace / "datasets" / "telemetry_stage1a.parquet")
@@ -35,19 +36,18 @@ def run_step03(workspace: Path) -> None:
         cache_path=workspace / "vlm_cache" / "reviews.jsonl",
     )
 
+    total = len(uncertain_df)
     print(
         f"[Step 03] VLM Provider: {provider.provider_name} | "
-        f"Reviewing {len(uncertain_df)} UNCERTAIN packages..."
+        f"Reviewing {total} UNCERTAIN packages (workers={workers}, JPEG-1024px upload optimization)..."
     )
 
-    reviews: dict[str, VLMReviewResult] = {}
+    tasks: list[tuple[str, str, dict, pd.Series]] = []
     for _, row in uncertain_df.iterrows():
         uid = str(row["unit_id"])
-        # Prefer raw lossless image for accurate intensity inspection (or overlay if raw missing)
         img_path = row["uncertain_raw_path"] or row["uncertain_overlay_path"]
         if not img_path or not Path(img_path).exists():
             continue
-
         context = {
             "unit_id": uid,
             "station_type": row["station_type"],
@@ -62,13 +62,25 @@ def run_step03(workspace: Path) -> None:
             "bond_force_gf": float(row["bond_force_gf"]),
             "stage_temp_c": float(row["stage_temp_c"]),
         }
-        res = reviewer.review_uncertain_unit(uid, img_path, context)
-        reviews[uid] = res
-        print(
-            f"  -> {uid}: Edge={row['edge_verdict']} ({row['top_defect_class']}) "
-            f"=> VLM={res.final_verdict} ({res.refined_defect_class}) | "
-            f"false_alarm={res.false_alarm_type} | cached={res.cached}"
-        )
+        tasks.append((uid, str(img_path), context, row))
+
+    reviews: dict[str, VLMReviewResult] = {}
+    done_cnt = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        fut_map = {
+            pool.submit(reviewer.review_uncertain_unit, uid, ipath, ctx): (uid, row)
+            for (uid, ipath, ctx, row) in tasks
+        }
+        for fut in as_completed(fut_map):
+            uid, row = fut_map[fut]
+            res = fut.result()
+            reviews[uid] = res
+            done_cnt += 1
+            print(
+                f"  [{done_cnt:02d}/{len(tasks):02d}] {uid}: Edge={row['edge_verdict']} ({row['top_defect_class']}) "
+                f"=> VLM={res.final_verdict} ({res.refined_defect_class}) | "
+                f"false_alarm={res.false_alarm_type} | cached={res.cached}"
+            )
 
     bus.apply_vlm_reviews(reviews)
     print(f"[Step 03] Backfilled {len(reviews)} VLM reviews into {bus.events_parquet}")
@@ -77,8 +89,9 @@ def run_step03(workspace: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Cloud VLM review on uncertain units.")
     parser.add_argument("--workspace", type=Path, default=default_workspace())
+    parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
-    run_step03(workspace=args.workspace)
+    run_step03(workspace=args.workspace, workers=args.workers)
 
 
 if __name__ == "__main__":

@@ -299,11 +299,16 @@ def build_stage1a_validation_strip(
         return Image.open(chosen).convert("RGB")
 
     good_support_img = Image.open(support_by_cls["good"]).convert("RGB")
+    all_good_templates = [
+        Image.open(p).convert("RGB")
+        for p in query_pool_by_cls.get("good", [support_by_cls["good"]])
+    ]
     rng = np.random.default_rng(seed)
 
     good_ref_paths: list[Path] = []
     for i in range(12):
-        ref_im = _apply_optical_jitter(good_support_img, rng)
+        tmpl = all_good_templates[i % len(all_good_templates)]
+        ref_im = _apply_optical_jitter(tmpl, rng)
         rp = good_ref_dir / f"good_ref_{i:02d}.png"
         ref_im.save(rp)
         good_ref_paths.append(rp)

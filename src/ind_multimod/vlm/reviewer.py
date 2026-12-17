@@ -1,14 +1,17 @@
-"""Pluggable VLM reviewer for ambiguous wire-bond detections and unseen PatchCore anomalies."""
+"""Pluggable VLM reviewer with JPEG payload compression, connection pooling, retries, and Drive caching."""
 
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -35,6 +38,30 @@ def _load_env_file_if_exists(env_path: Path) -> dict[str, str]:
     return loaded
 
 
+def compress_image_for_vlm_upload(
+    image_bytes: bytes,
+    max_side: int = 1024,
+    jpeg_quality: int = 85,
+) -> tuple[bytes, str]:
+    """Compress high-res lossless PNG (2-4 MB) into compact ~70 KB JPEG for fast cross-region upload.
+
+    Colab VMs run in US/overseas data centers while API gateways like `mapi.szsuanli.com`
+    sit across trans-Pacific links; shrinking multi-MB base64 bodies prevents TCP WriteTimeout
+    without losing wire-bond visual detail needed by VLMs.
+    """
+    im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    w, h = im.size
+    if max(w, h) > max_side:
+        scale = max_side / float(max(w, h))
+        im = im.resize(
+            (max(16, int(round(w * scale))), max(16, int(round(h * scale)))),
+            Image.LANCZOS,
+        )
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=jpeg_quality, optimize=True)
+    return buf.getvalue(), "image/jpeg"
+
+
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
     """Robustly parse JSON object from VLM response (handles markdown code fences)."""
     cleaned = raw_text.strip()
@@ -53,7 +80,7 @@ def build_wirebond_review_prompt(context: dict[str, Any]) -> str:
     station = context.get("station_type", "AOI_OPTICAL")
     imaging_guide = (
         "当前为【塑封前光学显微 AOI】图像。请重点区分：金属焊盘镜面高光反光（pad_specular_glare）、"
-        "银胶正常纹理（silver_epoxy_texture）等伪缺陷，与真实的断线（broken_wire）、漏焊（missing_wire）、"
+        "银胶正常纹理（silver_epoxy_texture）或正常排线背景等伪缺陷，与真实的断线（broken_wire）、漏焊（missing_wire）、"
         "第一焊点金球脱焊/偏心（lifted_ball / off_center_ball）、第二焊点鱼尾翘起（lifted_stitch）、"
         "冲丝/塌丝（wire_sweep / sagging_loop）或未知晶粒表面异物/划伤（die_surface_contamination）。"
         if station == "AOI_OPTICAL"
@@ -65,14 +92,13 @@ def build_wirebond_review_prompt(context: dict[str, Any]) -> str:
         f"{imaging_guide}\n\n"
         "【边缘端初筛与机台实时工况上下文】:\n"
         f"{json.dumps(context, ensure_ascii=False, indent=2)}\n\n"
-        "请仔细观察图像（图中橙色/红色框为边缘轻量模型低置信度候选区，青色圆圈为 PatchCore 未知异常峰值区），"
-        "仅输出严格合法的 JSON 对象，字段如下：\n"
+        "请仔细观察图像，仅输出严格合法的 JSON 对象，字段如下：\n"
         "{\n"
         '  "is_real_defect": true 或 false,\n'
         '  "final_verdict": "NG" 或 "OK",\n'
         '  "refined_defect_class": "good 或具体缺陷英文类名(如 lifted_stitch, broken_wire, wire_sweep, die_surface_contamination 等)",\n'
         '  "severity": "NONE" | "MINOR" | "MAJOR" | "CRITICAL",\n'
-        '  "false_alarm_type": "若为误报填写伪缺陷类型(如 pad_specular_glare / xray_wire_crossing_projection)，否则填 none",\n'
+        '  "false_alarm_type": "若为误报填写伪缺陷类型(如 pad_specular_glare / normal_layout_variation / xray_wire_crossing_projection)，否则填 none",\n'
         '  "visual_evidence": "一句话描述视觉形态判据（中文）",\n'
         '  "suspected_process_cause": "结合机台参数推测最可能的封测工艺诱因（中文）",\n'
         '  "recommended_action": "给产线设备工程师的处置建议（中文）"\n'
@@ -81,17 +107,21 @@ def build_wirebond_review_prompt(context: dict[str, Any]) -> str:
 
 
 class DriveVLMCache:
-    """Append-only JSONL cache on Google Drive keyed by (image_sha256, prompt_version, provider)."""
+    """Thread-safe append-only JSONL cache on Google Drive keyed by (image_sha256, prompt_version, provider)."""
 
     def __init__(self, cache_file: str | Path) -> None:
         self.cache_file = Path(cache_file)
         self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
         self._entries: dict[str, dict[str, Any]] = {}
         if self.cache_file.exists():
             for line in self.cache_file.read_text(encoding="utf-8").splitlines():
                 if line.strip():
-                    rec = json.loads(line)
-                    self._entries[rec["cache_key"]] = rec["result"]
+                    try:
+                        rec = json.loads(line)
+                        self._entries[rec["cache_key"]] = rec["result"]
+                    except Exception:
+                        continue
 
     @staticmethod
     def make_key(image_bytes: bytes, provider_name: str) -> str:
@@ -99,15 +129,17 @@ class DriveVLMCache:
         return f"{PROMPT_VERSION}:{provider_name}:{digest}"
 
     def get(self, key: str) -> dict[str, Any] | None:
-        return self._entries.get(key)
+        with self._lock:
+            return self._entries.get(key)
 
     def put(self, key: str, result: dict[str, Any]) -> None:
-        self._entries[key] = result
-        with self.cache_file.open("a", encoding="utf-8") as fh:
-            fh.write(
-                json.dumps({"cache_key": key, "result": result}, ensure_ascii=False)
-                + "\n"
-            )
+        with self._lock:
+            self._entries[key] = result
+            with self.cache_file.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    json.dumps({"cache_key": key, "result": result}, ensure_ascii=False)
+                    + "\n"
+                )
 
 
 class VLMProvider(ABC):
@@ -123,25 +155,38 @@ class VLMProvider(ABC):
 
 
 class OpenAICompatibleVLMProvider(VLMProvider):
-    """Works with OpenAI, Qwen-VL/DashScope, Gemini OpenAI-compat, vLLM, OpenRouter, Ollama."""
+    """Persistent keep-alive OpenAI-compatible VLM client with JPEG downscaling & retries."""
 
     def __init__(
         self,
         api_key: str,
         model: str,
-        base_url: str = "https://api.openai.com/v1",
-        timeout: float = 90.0,
+        base_url: str = DEFAULT_VLM_BASE_URL,
+        max_retries: int = 4,
+        max_image_side: int = 1024,
     ) -> None:
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
-        self.timeout = timeout
+        self.max_retries = max_retries
+        self.max_image_side = max_image_side
         self.provider_name = f"openai_compat:{model}"
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(connect=30.0, read=120.0, write=120.0, pool=30.0),
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=12),
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+        )
 
     def analyze_image(
         self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
     ) -> dict[str, Any]:
-        b64 = base64.b64encode(image_bytes).decode("ascii")
+        compact_bytes, compact_mime = compress_image_for_vlm_upload(
+            image_bytes, max_side=self.max_image_side, jpeg_quality=85
+        )
+        b64 = base64.b64encode(compact_bytes).decode("ascii")
         payload = {
             "model": self.model,
             "temperature": 0.1,
@@ -152,23 +197,45 @@ class OpenAICompatibleVLMProvider(VLMProvider):
                         {"type": "text", "text": prompt},
                         {
                             "type": "image_url",
-                            "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                            "image_url": {"url": f"data:{compact_mime};base64,{b64}"},
                         },
                     ],
                 }
             ],
         }
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-        }
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(
-                f"{self.base_url}/chat/completions", json=payload, headers=headers
-            )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-        return _extract_json_object(content)
+
+        last_err: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                resp = self._client.post(
+                    f"{self.base_url}/chat/completions", json=payload
+                )
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    raise httpx.HTTPStatusError(
+                        f"Transient HTTP {resp.status_code}",
+                        request=resp.request,
+                        response=resp,
+                    )
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                return _extract_json_object(content)
+            except (
+                httpx.TimeoutException,
+                httpx.TransportError,
+                httpx.HTTPStatusError,
+                json.JSONDecodeError,
+                KeyError,
+            ) as exc:
+                last_err = exc
+                if attempt < self.max_retries:
+                    backoff = 1.5 * (2 ** (attempt - 1))
+                    print(
+                        f"    [VLM Retry {attempt}/{self.max_retries}] {type(exc).__name__}: {exc} "
+                        f"(retrying in {backoff:.1f}s...)"
+                    )
+                    time.sleep(backoff)
+        assert last_err is not None
+        raise last_err
 
 
 class GeminiRESTVLMProvider(VLMProvider):
@@ -178,17 +245,21 @@ class GeminiRESTVLMProvider(VLMProvider):
         self,
         api_key: str,
         model: str = "gemini-2.5-flash",
-        timeout: float = 90.0,
+        max_retries: int = 3,
     ) -> None:
         self.api_key = api_key
         self.model = model
-        self.timeout = timeout
+        self.max_retries = max_retries
         self.provider_name = f"gemini:{model}"
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(connect=30.0, read=120.0, write=120.0, pool=30.0)
+        )
 
     def analyze_image(
         self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
     ) -> dict[str, Any]:
-        b64 = base64.b64encode(image_bytes).decode("ascii")
+        compact_bytes, compact_mime = compress_image_for_vlm_upload(image_bytes)
+        b64 = base64.b64encode(compact_bytes).decode("ascii")
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.model}:generateContent?key={self.api_key}"
@@ -198,7 +269,7 @@ class GeminiRESTVLMProvider(VLMProvider):
                 {
                     "parts": [
                         {"text": prompt},
-                        {"inline_data": {"mime_type": mime_type, "data": b64}},
+                        {"inline_data": {"mime_type": compact_mime, "data": b64}},
                     ]
                 }
             ],
@@ -207,27 +278,29 @@ class GeminiRESTVLMProvider(VLMProvider):
                 "responseMimeType": "application/json",
             },
         }
-        with httpx.Client(timeout=self.timeout) as client:
-            resp = client.post(url, json=payload)
-            resp.raise_for_status()
-            text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-        return _extract_json_object(text)
+        last_err: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                resp = self._client.post(url, json=payload)
+                resp.raise_for_status()
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                return _extract_json_object(text)
+            except Exception as exc:
+                last_err = exc
+                if attempt < self.max_retries:
+                    time.sleep(1.5 * attempt)
+        assert last_err is not None
+        raise last_err
 
 
 class HeuristicMockVLMProvider(VLMProvider):
-    """Offline fallback VLM simulator using image pixel statistics + machine telemetry cues.
-
-    Allows running the complete 4-notebook Colab validation loop immediately before live API
-    credentials are injected, while realistically modeling VLM semantic review behavior.
-    """
+    """Offline fallback VLM simulator using image pixel statistics + machine telemetry cues."""
 
     provider_name = "offline_heuristic_mock_vlm"
 
     def analyze_image(
         self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
     ) -> dict[str, Any]:
-        import io
-
         im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
         arr = np.asarray(im, dtype=np.float32)
         gray = arr.mean(axis=2)
@@ -239,12 +312,10 @@ class HeuristicMockVLMProvider(VLMProvider):
         usg_power = float(context.get("usg_power_mw", 95.0))
         stage_temp = float(context.get("stage_temp_c", 175.0))
 
-        # Check for extreme bright saturated ellipse hotspot typical of specular pad glare
         bright_ratio = float((gray > 244.0).mean())
         dark_cluster_ratio = float((gray < 24.0).mean())
 
         if triage_reason.startswith("unknown_patchcore_anomaly"):
-            # Distinguish specular glare hotspot vs true foreign particle / die scratch
             if bright_ratio > 0.0018 and dark_cluster_ratio < 0.015:
                 return {
                     "is_real_defect": False,
@@ -267,7 +338,6 @@ class HeuristicMockVLMProvider(VLMProvider):
                 "recommended_action": "隔离当前条带进行高倍镜复检，清洁固晶吸嘴与焊线工作台负压除尘通道。",
             }
 
-        # Borderline primary detector box review
         if bright_ratio > 0.0022 and top_score < 0.52:
             return {
                 "is_real_defect": False,
@@ -280,7 +350,6 @@ class HeuristicMockVLMProvider(VLMProvider):
                 "recommended_action": "放行良品，可将该反光负样本回流至下一版训练集。",
             }
 
-        # Real borderline wire-bond defect rescued / confirmed with equipment telemetry correlation
         if cap_count > 44000 or usg_power < 83.0:
             cause = (
                 f"劈刀累计打线已达 {cap_count} 次（超警戒阈值）且超声功率偏低 ({usg_power:.1f} mW)，"
@@ -301,7 +370,9 @@ class HeuristicMockVLMProvider(VLMProvider):
             "is_real_defect": True,
             "final_verdict": "NG",
             "refined_defect_class": refined,
-            "severity": "MAJOR" if refined in ("lifted_stitch", "sagging_loop", "wire_sweep") else "CRITICAL",
+            "severity": "MAJOR"
+            if refined in ("lifted_stitch", "sagging_loop", "wire_sweep")
+            else "CRITICAL",
             "false_alarm_type": "none",
             "visual_evidence": f"局部放大可见明确 {refined} 形态特征，焊点结合面或金线连续性异常，确认为真实缺陷。",
             "suspected_process_cause": cause,
@@ -346,11 +417,12 @@ def create_vlm_provider_from_env(
 
 
 class WireBondVLMReviewer:
-    """High-level coordinator running VLM semantic review with Drive JSONL caching."""
+    """High-level coordinator running VLM semantic review with Drive JSONL caching & fallback."""
 
     def __init__(self, provider: VLMProvider, cache_path: str | Path) -> None:
         self.provider = provider
         self.cache = DriveVLMCache(cache_path)
+        self._fallback = HeuristicMockVLMProvider()
 
     def review_uncertain_unit(
         self,
@@ -380,8 +452,17 @@ class WireBondVLMReviewer:
             )
 
         prompt = build_wirebond_review_prompt(context)
-        parsed = self.provider.analyze_image(img_bytes, mime, prompt, context)
-        self.cache.put(key, parsed)
+        try:
+            parsed = self.provider.analyze_image(img_bytes, mime, prompt, context)
+            used_provider = self.provider.provider_name
+            self.cache.put(key, parsed)
+        except Exception as exc:
+            print(
+                f"    [VLM Fallback] {unit_id} live API failed after retries ({exc}); "
+                "using heuristic fallback so batch continues."
+            )
+            parsed = self._fallback.analyze_image(img_bytes, mime, prompt, context)
+            used_provider = f"{self.provider.provider_name}(fallback)"
 
         return VLMReviewResult(
             unit_id=unit_id,
@@ -393,6 +474,6 @@ class WireBondVLMReviewer:
             visual_evidence=str(parsed.get("visual_evidence", "")),
             suspected_process_cause=str(parsed.get("suspected_process_cause", "")),
             recommended_action=str(parsed.get("recommended_action", "")),
-            provider_name=self.provider.provider_name,
+            provider_name=used_provider,
             cached=False,
         )
