@@ -20,7 +20,7 @@ from PIL import Image
 
 from ..schemas import VLMReviewResult
 
-PROMPT_VERSION = "wb-v1.0"
+PROMPT_VERSION = "wb-v1.1"
 DEFAULT_VLM_BASE_URL = "https://mapi.szsuanli.com/v1"
 DEFAULT_VLM_MODEL = "qwen3-vl-plus"
 
@@ -42,28 +42,30 @@ def build_micro_roi_vlm_view(
     raw_img: Image.Image,
     focus_norm_xy: tuple[float, float] = (0.5, 0.5),
     focus_box: tuple[float, float, float, float] | None = None,
-    crop_size: int = 288,
+    crop_size: int = 384,
 ) -> tuple[bytes, str]:
-    """Compose a production-realistic `[Global Low-Res Context | 1:1 Native Micro-ROI Crop]` JPEG (~22 KB).
+    """Compose `[384x384 Global Context | 384x384 True 1:1 Native Peak Micro-ROI]` JPEG (~36 KB).
 
-    Instead of streaming multi-megabyte full frames from the production line, the edge node sends:
-    - Left (288x288): Downsampled global chip overview with a small yellow box marking the ROI location;
-    - Right (288x288): 1:1 native-pixel micro-crop around the suspicious bond pad / wire segment.
+    Caps the micro-crop window at <= 42% of the full chip width around the hotspot center so
+    1-2px thin broken bond wires or small foreign particles are always genuinely magnified,
+    never diluted by a wide CAM bounding box.
     """
     rgb = raw_img.convert("RGB")
     w, h = rgb.size
+    max_local_span = max(160, int(round(min(w, h) * 0.42)))
 
     if focus_box is not None:
         bx0, by0, bx1, by1 = focus_box
         cx = int(round((bx0 + bx1) * 0.5))
         cy = int(round((by0 + by1) * 0.5))
-        span = max(crop_size, int(round(max(bx1 - bx0, by1 - by0) * 1.45)))
+        raw_box_span = int(round(max(bx1 - bx0, by1 - by0) * 1.15))
+        span = min(max_local_span, max(min(crop_size, max_local_span), raw_box_span))
     else:
         cx = int(round(focus_norm_xy[0] * w))
         cy = int(round(focus_norm_xy[1] * h))
-        span = crop_size
+        span = min(crop_size, max_local_span)
 
-    span = min(span, max(w, h))
+    span = min(span, w, h)
     half = span // 2
     x0 = max(0, min(w - span, cx - half))
     y0 = max(0, min(h - span, cy - half))
@@ -88,7 +90,7 @@ def build_micro_roi_vlm_view(
     composite.paste(micro_crop, (crop_size + 6, 0))
 
     buf = io.BytesIO()
-    composite.save(buf, format="JPEG", quality=85, optimize=True)
+    composite.save(buf, format="JPEG", quality=88, optimize=True)
     return buf.getvalue(), "image/jpeg"
 
 
@@ -142,8 +144,12 @@ def build_wirebond_review_prompt(context: dict[str, Any]) -> str:
         "第一焊点金球脱焊/偏心（lifted_ball / off_center_ball）、第二焊点鱼尾翘起（lifted_stitch）、"
         "冲丝/塌丝（wire_sweep / sagging_loop）或未知晶粒表面异物/划伤（die_surface_contamination）。"
         if station == "AOI_OPTICAL"
-        else "当前为【塑封后 X-Ray 透视 AXI】图像。请重点区分：多层三维金线弧度在二维投影下的正常空间交叉"
-        "（xray_wire_crossing_projection），与真实物理碰线短路（wire_touch）、模流冲丝（wire_sweep）及金球颈部断裂（broken_ball_neck）。"
+        else "当前为【塑封后 X-Ray 透视 AXI】图像（左图为全芯片概览及黄框定位，右图为该黄框区域的 1:1 高清微距放大特写）。\n"
+        "请仔细逐根核查右图微距特写及左图全貌中的金线与引脚：\n"
+        "1) 若发现任何断线悬空/卷曲（broken_wire）、金球颈部断裂（broken_ball_neck）、第二焊点鱼尾脱焊（lifted_stitch）、"
+        "引线明显弯曲偏移或碰线（wire_sweep / wire_touch / depress_wire）、内引脚偏移（inner_shift_lead）或深色高密度异物点（foreign_material），"
+        "必须严格判定为真实缺陷 `\"NG\"`（宁严勿漏）；\n"
+        "2) 仅当所有金线从芯片焊盘到外引脚根根连续笔直、间距均匀对称、焊球饱满且无任何异物黑点时，才判定为投影伪影 `\"OK\"`（xray_wire_crossing_projection）。"
     )
     return (
         "你是资深半导体后道封测（OSAT）引线键合（Wire Bonding）失效分析与视觉质检专家。\n"

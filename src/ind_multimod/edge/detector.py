@@ -652,15 +652,18 @@ class PyTorchMultiLabelCamDetector(EdgeDetector):
         elif self.classes:
             self._init_network(len(self.classes))
 
-    def _init_network(self, num_classes: int) -> None:
+    def _init_network(self, num_classes: int, unfreeze_all: bool = True) -> None:
         backbone = load_resnet18_backbone(
             pretrained=self._pretrained_backbone,
             device=self.device,
             pretrained_dir=self._pretrained_dir,
         )
-        # Unfreeze layer3, layer4 for fine-tuning on X-Ray wire-bond imagery
+        # Unfreeze full backbone so shallow conv1/layer1/layer2 adapt to thin 1-2px X-Ray bond wires
         for name, param in backbone.named_parameters():
-            param.requires_grad_(name.startswith(("layer3", "layer4")))
+            if unfreeze_all:
+                param.requires_grad_(True)
+            else:
+                param.requires_grad_(name.startswith(("layer3", "layer4")))
 
         def _hook(_mod, _inp, out: torch.Tensor) -> None:
             self._layer4_feat = out
@@ -752,19 +755,23 @@ class PyTorchMultiLabelCamDetector(EdgeDetector):
             )
             merged_mask = np.maximum(merged_mask, up_cam * sc)
 
-            hot = (cam_norm >= 0.55).cpu().numpy()
+            # Tighten hotspot localization to top >=0.75 peak region so bounding boxes
+            # frame the specific defective wire/pad corner rather than 75% of the package
+            hot = (cam_norm >= 0.75).cpu().numpy()
             ys, xs = np.where(hot)
             if len(xs) == 0:
                 pk = int(cam_norm.view(-1).argmax().item())
                 py, px = divmod(pk, wf)
                 xs, ys = np.array([px]), np.array([py])
 
-            x0 = max(0.0, (float(xs.min()) - 0.3) / wf * orig_w)
-            y0 = max(0.0, (float(ys.min()) - 0.3) / hf * orig_h)
-            x1 = min(float(orig_w), (float(xs.max()) + 1.3) / wf * orig_w)
-            y1 = min(float(orig_h), (float(ys.max()) + 1.3) / hf * orig_h)
-            norm_cx = ((x0 + x1) * 0.5) / max(float(orig_w), 1.0)
-            norm_cy = ((y0 + y1) * 0.5) / max(float(orig_h), 1.0)
+            x0 = max(0.0, (float(xs.min()) - 0.15) / wf * orig_w)
+            y0 = max(0.0, (float(ys.min()) - 0.15) / hf * orig_h)
+            x1 = min(float(orig_w), (float(xs.max()) + 1.15) / wf * orig_w)
+            y1 = min(float(orig_h), (float(ys.max()) + 1.15) / hf * orig_h)
+            pk_flat = int(cam_norm.view(-1).argmax().item())
+            pky, pkx = divmod(pk_flat, wf)
+            norm_cx = (pkx + 0.5) / max(float(wf), 1.0)
+            norm_cy = (pky + 0.5) / max(float(hf), 1.0)
 
             results.append(
                 DetectionBox(

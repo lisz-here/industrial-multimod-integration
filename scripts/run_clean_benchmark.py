@@ -158,11 +158,11 @@ def prepare_clean_aoi_splits(clean_root: Path) -> tuple[Path, list[Path], list[d
 def ensure_trained_aoi_yolo(
     data_yaml: Path,
     models_dir: Path,
-    epochs: int = 25,
-    imgsz: int = 512,
+    epochs: int = 40,
+    imgsz: int = 640,
     retrain: bool = False,
 ) -> PyTorchYoloDetector:
-    target_pt = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}.pt"
+    target_pt = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v2.pt"
     pretrained_dir = models_dir / "pretrained"
     if not target_pt.exists() or retrain:
         from ultralytics import YOLO
@@ -170,7 +170,7 @@ def ensure_trained_aoi_yolo(
         base_pt = resolve_yolo_weight_path("yolo11n.pt", pretrained_dir)
         device = str(select_torch_device())
         print(
-            f"[CleanAOI] Fine-tuning compact YOLO11n ({imgsz}px, {epochs} epochs) on real NTUST micrographs..."
+            f"[CleanAOI] Fine-tuning compact YOLO11n ({imgsz}px, {epochs} epochs, rot/flip aug) on real NTUST micrographs..."
         )
         model = YOLO(str(base_pt))
         res = model.train(
@@ -178,9 +178,12 @@ def ensure_trained_aoi_yolo(
             epochs=epochs,
             imgsz=imgsz,
             batch=16,
+            degrees=15.0,
+            flipud=0.5,
+            fliplr=0.5,
             device=device,
             project=str(models_dir.parent / "runs"),
-            name=f"ntust_aoi_yolo11n_{imgsz}",
+            name=f"ntust_aoi_yolo11n_{imgsz}_v2",
             exist_ok=True,
             verbose=False,
         )
@@ -194,11 +197,11 @@ def ensure_trained_aoi_yolo(
         weights_pt=target_pt,
         pretrained_dir=pretrained_dir,
         class_thresholds={
-            "broken_wire": 0.45,
-            "missing_wire": 0.45,
-            "sagged_wire": 0.45,
+            "broken_wire": 0.40,
+            "missing_wire": 0.40,
+            "sagged_wire": 0.40,
         },
-        enable_tiling=False,  # Production fixed-512px single-pass fast inference!
+        enable_tiling=False,
     )
 
 
@@ -223,16 +226,40 @@ XRAY_DEFECT_CLASSES: tuple[str, ...] = (
 
 
 class _XRayMultiLabelDataset(Dataset):
-    def __init__(self, records: list[tuple[Path, np.ndarray]], size: int = 512) -> None:
+    def __init__(
+        self,
+        records: list[tuple[Path, np.ndarray]],
+        size: int = 640,
+        augment: bool = False,
+    ) -> None:
         self.records = records
         self.size = size
+        self.augment = augment
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        from PIL import ImageEnhance
+
         img_p, target_vec = self.records[idx]
-        im = Image.open(img_p).convert("RGB").resize((self.size, self.size), Image.BILINEAR)
+        im = Image.open(img_p).convert("RGB")
+        if self.augment:
+            # Rotation & flip invariance for QFP/BGA X-Ray package scans
+            k90 = int(np.random.randint(0, 4))
+            if k90:
+                im = im.rotate(90 * k90)
+            if np.random.rand() < 0.5:
+                im = im.transpose(Image.FLIP_LEFT_RIGHT)
+            if np.random.rand() < 0.5:
+                im = im.transpose(Image.FLIP_TOP_BOTTOM)
+            fine_deg = float(np.random.uniform(-18.0, 18.0))
+            if abs(fine_deg) > 1.0:
+                im = im.rotate(fine_deg, resample=Image.BILINEAR)
+            im = ImageEnhance.Contrast(im).enhance(float(np.random.uniform(0.92, 1.08)))
+            im = ImageEnhance.Brightness(im).enhance(float(np.random.uniform(0.93, 1.07)))
+
+        im = im.resize((self.size, self.size), Image.BILINEAR)
         arr = np.asarray(im, dtype=np.float32) / 255.0
         t = torch.from_numpy(arr).permute(2, 0, 1)
         mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
@@ -287,11 +314,18 @@ def _read_xray_split_rows(
 
 def prepare_clean_xray_splits(
     clean_root: Path,
-) -> tuple[list[tuple[Path, np.ndarray]], list[Path], list[dict[str, Any]]]:
+) -> tuple[
+    list[tuple[Path, np.ndarray]],
+    list[tuple[Path, np.ndarray]],
+    list[Path],
+    list[dict[str, Any]],
+]:
     train_rows = _read_xray_split_rows(clean_root, ("train",))
+    valid_rows = _read_xray_split_rows(clean_root, ("valid",))
     test_rows = _read_xray_split_rows(clean_root, ("test",))
 
     train_pairs = [(r["image_path"], r["target_vec"]) for r in train_rows]
+    valid_pairs = [(r["image_path"], r["target_vec"]) for r in valid_rows]
     good_train = [r["image_path"] for r in train_rows if r["gt_verdict"] == "OK"][:28]
 
     eval_manifest: list[dict[str, Any]] = []
@@ -318,22 +352,88 @@ def prepare_clean_xray_splits(
                 "ground_truth_class": gt_c,
             }
         )
-    return train_pairs, good_train, eval_manifest
+    return train_pairs, valid_pairs, good_train, eval_manifest
+
+
+@torch.no_grad()
+def _predict_xray_probs(
+    det: PyTorchMultiLabelCamDetector, loader: DataLoader
+) -> tuple[np.ndarray, np.ndarray]:
+    assert det.backbone is not None and det.head is not None
+    det.backbone.eval()
+    det.head.eval()
+    all_p, all_y = [], []
+    for xb, yb in loader:
+        xb = xb.to(det.device)
+        probs = torch.sigmoid(det.head(det.backbone(xb))).cpu().numpy()
+        all_p.append(probs)
+        all_y.append(yb.numpy())
+    return np.concatenate(all_p, axis=0), np.concatenate(all_y, axis=0)
+
+
+def _calibrate_per_class_thresholds(
+    val_probs: np.ndarray,
+    val_targets: np.ndarray,
+    classes: tuple[str, ...],
+) -> tuple[dict[str, float], float]:
+    """Calibrate per-class thresholds on independent `valid` split to maximize chip-level NG/OK F1."""
+    base_thrs = np.full((len(classes),), 0.48, dtype=np.float32)
+    grid = np.linspace(0.28, 0.72, 23)
+    for c_i in range(len(classes)):
+        y_c = val_targets[:, c_i] > 0.5
+        if y_c.sum() < 2:
+            continue
+        best_t, best_f = 0.48, -1.0
+        for t in grid:
+            p_c = val_probs[:, c_i] >= t
+            tp = float((y_c & p_c).sum())
+            fp = float((~y_c & p_c).sum())
+            fn = float((y_c & ~p_c).sum())
+            # Slight recall emphasis (F_1.1) so subtle broken wires are not missed
+            beta2 = 1.21
+            f_b = (1 + beta2) * tp / max((1 + beta2) * tp + beta2 * fn + fp, 1e-8)
+            if f_b > best_f:
+                best_f = f_b
+                best_t = float(t)
+        base_thrs[c_i] = best_t
+
+    # Fine-tune global scale multiplier on chip-level binary NG vs OK F1 across valid set
+    val_gt_ng = val_targets.sum(axis=1) > 0.5
+    best_mult, best_chip_f1 = 1.0, -1.0
+    for mult in np.linspace(0.78, 1.22, 23):
+        cand_thrs = np.clip(base_thrs * mult, 0.22, 0.82)
+        pred_ng = (val_probs >= cand_thrs[None, :]).any(axis=1)
+        tp = float((val_gt_ng & pred_ng).sum())
+        fp = float((~val_gt_ng & pred_ng).sum())
+        fn = float((val_gt_ng & ~pred_ng).sum())
+        f1 = 2.0 * tp / max(2.0 * tp + fp + fn, 1e-8)
+        if f1 > best_chip_f1:
+            best_chip_f1 = f1
+            best_mult = float(mult)
+
+    final_thrs = np.clip(base_thrs * best_mult, 0.22, 0.82)
+    return (
+        {cls_name: round(float(final_thrs[i]), 3) for i, cls_name in enumerate(classes)},
+        round(float(best_chip_f1), 4),
+    )
 
 
 def ensure_trained_xray_cam_detector(
     train_pairs: list[tuple[Path, np.ndarray]],
+    valid_pairs: list[tuple[Path, np.ndarray]],
     models_dir: Path,
-    epochs: int = 12,
-    imgsz: int = 512,
+    epochs: int = 30,
+    imgsz: int = 640,
     retrain: bool = False,
 ) -> PyTorchMultiLabelCamDetector:
-    target_pt = models_dir / f"clean_xray_multilabel_cam_{imgsz}.pt"
+    target_pt = models_dir / f"clean_xray_multilabel_cam_{imgsz}_v2.pt"
     pretrained_dir = models_dir / "pretrained"
     if not target_pt.exists() or retrain:
+        import copy
+
         print(
-            f"[CleanXRay] Training pure-PyTorch ResNet18 Multi-Label + Spatial CAM ({imgsz}px, "
-            f"{len(train_pairs)} train scans, {epochs} epochs)..."
+            f"[CleanXRay] Training full-backbone PyTorch ResNet18 Multi-Label + CAM ({imgsz}px, "
+            f"rot/flip aug, {len(train_pairs)} train / {len(valid_pairs)} valid scans, {epochs} epochs)..."
         )
         det = PyTorchMultiLabelCamDetector(
             defect_classes=XRAY_DEFECT_CLASSES,
@@ -342,47 +442,79 @@ def ensure_trained_xray_cam_detector(
             input_size=imgsz,
         )
         assert det.backbone is not None and det.head is not None
-        ds = _XRayMultiLabelDataset(train_pairs, size=imgsz)
-        loader = DataLoader(ds, batch_size=24, shuffle=True, num_workers=0)
+        train_ds = _XRayMultiLabelDataset(train_pairs, size=imgsz, augment=True)
+        valid_ds = _XRayMultiLabelDataset(valid_pairs, size=imgsz, augment=False)
+        train_loader = DataLoader(train_ds, batch_size=20, shuffle=True, num_workers=0)
+        valid_loader = DataLoader(valid_ds, batch_size=24, shuffle=False, num_workers=0)
 
-        # Compute positive class weights to handle class imbalance cleanly
         pos_counts = np.stack([p[1] for p in train_pairs], axis=0).sum(axis=0)
         neg_counts = len(train_pairs) - pos_counts
         pos_weight = torch.tensor(
-            np.clip(neg_counts / np.maximum(pos_counts, 1.0), 1.0, 8.0),
+            np.clip(neg_counts / np.maximum(pos_counts, 1.0), 1.0, 3.8),
             dtype=torch.float32,
             device=det.device,
         )
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
-        params = [p for p in det.backbone.parameters() if p.requires_grad] + list(
-            det.head.parameters()
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": det.backbone.parameters(), "lr": 1.6e-4},
+                {"params": det.head.parameters(), "lr": 5.5e-4},
+            ],
+            weight_decay=1e-4,
         )
-        optimizer = torch.optim.AdamW(params, lr=3e-4, weight_decay=1e-4)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=epochs, eta_min=1e-5
+        )
 
-        det.backbone.train()
-        det.head.train()
+        best_val_f1 = -1.0
+        best_bb_state = copy.deepcopy(det.backbone.state_dict())
+        best_hd_state = copy.deepcopy(det.head.state_dict())
+        best_thrs: dict[str, float] = {c: 0.48 for c in XRAY_DEFECT_CLASSES}
+
         for ep in range(1, epochs + 1):
+            det.backbone.train()
+            det.head.train()
             total_loss = 0.0
-            for xb, yb in loader:
+            for xb, yb in train_loader:
                 xb = xb.to(det.device)
                 yb = yb.to(det.device)
                 optimizer.zero_grad()
-                feats = det.backbone(xb)
-                logits = det.head(feats)
+                logits = det.head(det.backbone(xb))
                 loss = criterion(logits, yb)
                 loss.backward()
                 optimizer.step()
                 total_loss += float(loss.item()) * len(xb)
-            if ep in (1, epochs // 2, epochs):
-                print(f"  [Epoch {ep:02d}/{epochs:02d}] BCE Loss: {total_loss / len(ds):.4f}")
+            scheduler.step()
 
+            if ep >= 8 and (ep % 2 == 0 or ep == epochs):
+                vp, vy = _predict_xray_probs(det, valid_loader)
+                thrs_ep, val_f1 = _calibrate_per_class_thresholds(
+                    vp, vy, XRAY_DEFECT_CLASSES
+                )
+                if val_f1 >= best_val_f1:
+                    best_val_f1 = val_f1
+                    best_bb_state = copy.deepcopy(det.backbone.state_dict())
+                    best_hd_state = copy.deepcopy(det.head.state_dict())
+                    best_thrs = thrs_ep
+                if ep in (8, 16, 24, epochs):
+                    print(
+                        f"  [Epoch {ep:02d}/{epochs:02d}] Loss: {total_loss / len(train_ds):.4f} "
+                        f"| Valid Calibrated F1: {val_f1:.2%} (Best: {best_val_f1:.2%})"
+                    )
+
+        det.backbone.load_state_dict(best_bb_state)
+        det.head.load_state_dict(best_hd_state)
+        det.class_thresholds = best_thrs
         det.backbone.eval()
         det.head.eval()
         det.save_pt(target_pt)
-        print(f"[CleanXRay] Saved X-Ray Multi-Label CAM detector -> {target_pt}")
+        print(
+            f"[CleanXRay] Saved v2 X-Ray CAM detector (Valid F1={best_val_f1:.2%}) -> {target_pt}"
+        )
+        print(f"[CleanXRay] Calibrated thresholds: {det.class_thresholds}")
         return det
 
-    print(f"[CleanXRay] Reusing persisted X-Ray Multi-Label CAM detector -> {target_pt}")
+    print(f"[CleanXRay] Reusing persisted v2 X-Ray Multi-Label CAM detector -> {target_pt}")
     return PyTorchMultiLabelCamDetector(
         checkpoint_pt=target_pt,
         pretrained_dir=pretrained_dir,
@@ -433,8 +565,12 @@ def execute_clean_track(
         detector = ensure_trained_aoi_yolo(yaml_p, models_dir, retrain=retrain)
         patch_pt = models_dir / "clean_aoi_patchcore.pt"
     else:
-        train_pairs, good_refs, eval_manifest = prepare_clean_xray_splits(clean_root)
-        detector = ensure_trained_xray_cam_detector(train_pairs, models_dir, retrain=retrain)
+        train_pairs, valid_pairs, good_refs, eval_manifest = prepare_clean_xray_splits(
+            clean_root
+        )
+        detector = ensure_trained_xray_cam_detector(
+            train_pairs, valid_pairs, models_dir, retrain=retrain
+        )
         patch_pt = models_dir / "clean_xray_patchcore.pt"
 
     patchcore = TorchvisionPatchCoreChecker(
@@ -452,20 +588,20 @@ def execute_clean_track(
     telem_parquet = track_workspace / f"telemetry_{track}.parquet"
     telem_df = synthesize_stage1a_telemetry(eval_manifest, output_parquet=telem_parquet)
 
-    router = SmartTriageRouter(SmartTriageConfig(low_ratio_alpha=0.65, high_ratio_beta=1.22))
+    router = SmartTriageRouter(SmartTriageConfig(low_ratio_alpha=0.58, high_ratio_beta=1.22))
     bus = DriveFileBus(track_workspace / "triage_bus")
     bus.reset()
     viz_store = DebugVisualStore(track_workspace) if save_debug_visuals else None
     viz_records: list[dict[str, Any]] = []
 
     print(
-        f"[{track.upper()}] Running 512px Edge Inference + Smart Triage on {len(eval_manifest)} held-out clean units..."
+        f"[{track.upper()}] Running 640px v2 Edge Inference + Smart Triage on {len(eval_manifest)} held-out clean units..."
     )
     latencies: list[float] = []
     for item in eval_manifest:
         img = Image.open(item["image_path"]).convert("RGB")
         t0 = time.perf_counter()
-        cands, det_mask = detector.detect_with_mask(img, candidate_floor_factor=0.60)
+        cands, det_mask = detector.detect_with_mask(img, candidate_floor_factor=0.52)
         anom = patchcore.check(img)
         outcome = router.route(img, cands, anom)
         lat_ms = (time.perf_counter() - t0) * 1000.0

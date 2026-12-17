@@ -1,0 +1,9 @@
+{
+  "total_units": 86,
+  "ok_count": 33,
+  "ng_confident_count": 50,
+  "uncertain_count": 3,
+  "total_raw_image_bytes": 34667891,
+  "total_transmitted_bytes": 4010539,
+  "bandwidth_saved_ratio": 0.8843
+}
