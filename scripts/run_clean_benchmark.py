@@ -75,7 +75,17 @@ def default_workspace() -> Path:
 
 def prepare_clean_aoi_splits(clean_root: Path) -> tuple[Path, list[Path], list[dict[str, Any]]]:
     """Return `(fixed_data_yaml, good_train_imgs, heldout_eval_manifest)` for NTUST Optical AOI."""
-    ntust_dir = clean_root / "ntust_aoi"
+    src_ntust_dir = clean_root / "ntust_aoi"
+    # Stage dataset onto fast local SSD (/tmp) when running on Colab Drive FUSE mount
+    if str(src_ntust_dir).startswith("/content/drive"):
+        ssd_ntust = Path("/tmp/ind_multimod_ssd/ntust_aoi")
+        if not (ssd_ntust / "data.yaml").exists():
+            print("[CleanAOI] Staging 471 NTUST images from Drive FUSE to local SSD (/tmp) once...")
+            ssd_ntust.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src_ntust_dir, ssd_ntust, dirs_exist_ok=True)
+        ntust_dir = ssd_ntust
+    else:
+        ntust_dir = src_ntust_dir
     raw_yaml = yaml.safe_load((ntust_dir / "data.yaml").read_text(encoding="utf-8"))
     names: list[str] = list(raw_yaml["names"])
 
@@ -225,46 +235,60 @@ XRAY_DEFECT_CLASSES: tuple[str, ...] = (
 )
 
 
-class _XRayMultiLabelDataset(Dataset):
-    def __init__(
-        self,
-        records: list[tuple[Path, np.ndarray]],
-        size: int = 640,
-        augment: bool = False,
-    ) -> None:
-        self.records = records
-        self.size = size
-        self.augment = augment
+def _preload_xray_tensors_to_ram(
+    records: list[tuple[Path, np.ndarray]],
+    size: int = 576,
+    io_threads: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Read X-Ray JPEGs from Google Drive ONCE in parallel into compact uint8 RAM tensors.
 
-    def __len__(self) -> int:
-        return len(self.records)
+    Eliminates 20,000+ repeated per-epoch Google Drive FUSE file-open RPCs.
+    """
+    t0 = time.perf_counter()
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-        from PIL import ImageEnhance
+    def _read_one(idx_rec: tuple[int, tuple[Path, np.ndarray]]) -> tuple[int, np.ndarray, np.ndarray]:
+        i, (img_p, target_vec) = idx_rec
+        im = Image.open(img_p).convert("RGB").resize((size, size), Image.BILINEAR)
+        arr = np.asarray(im, dtype=np.uint8).transpose(2, 0, 1)
+        return i, arr, target_vec
 
-        img_p, target_vec = self.records[idx]
-        im = Image.open(img_p).convert("RGB")
-        if self.augment:
-            # Rotation & flip invariance for QFP/BGA X-Ray package scans
-            k90 = int(np.random.randint(0, 4))
-            if k90:
-                im = im.rotate(90 * k90)
-            if np.random.rand() < 0.5:
-                im = im.transpose(Image.FLIP_LEFT_RIGHT)
-            if np.random.rand() < 0.5:
-                im = im.transpose(Image.FLIP_TOP_BOTTOM)
-            fine_deg = float(np.random.uniform(-18.0, 18.0))
-            if abs(fine_deg) > 1.0:
-                im = im.rotate(fine_deg, resample=Image.BILINEAR)
-            im = ImageEnhance.Contrast(im).enhance(float(np.random.uniform(0.92, 1.08)))
-            im = ImageEnhance.Brightness(im).enhance(float(np.random.uniform(0.93, 1.07)))
+    n = len(records)
+    imgs_u8 = np.empty((n, 3, size, size), dtype=np.uint8)
+    targets = np.empty((n, records[0][1].shape[0]), dtype=np.float32)
 
-        im = im.resize((self.size, self.size), Image.BILINEAR)
-        arr = np.asarray(im, dtype=np.float32) / 255.0
-        t = torch.from_numpy(arr).permute(2, 0, 1)
-        mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
-        std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
-        return (t - mean) / std, torch.from_numpy(target_vec)
+    with ThreadPoolExecutor(max_workers=io_threads) as pool:
+        for i, arr, tvec in pool.map(_read_one, enumerate(records)):
+            imgs_u8[i] = arr
+            targets[i] = tvec
+
+    dt = time.perf_counter() - t0
+    print(f"  [RAM Preload] Cached {n} X-Ray scans ({size}x{size}) from Drive into RAM in {dt:.1f}s")
+    return torch.from_numpy(imgs_u8), torch.from_numpy(targets)
+
+
+def _normalize_and_gpu_augment(
+    xb_u8: torch.Tensor,
+    device: torch.device,
+    augment: bool,
+) -> torch.Tensor:
+    """Fast vectorized normalization + GPU batch rotation/flip/exposure augmentation."""
+    x = xb_u8.to(device=device, dtype=torch.float32).div_(255.0)
+    if augment:
+        k90 = int(torch.randint(0, 4, (1,)).item())
+        if k90:
+            x = torch.rot90(x, k=k90, dims=(2, 3))
+        bsz = x.shape[0]
+        hflip = torch.rand((bsz, 1, 1, 1), device=device) < 0.5
+        vflip = torch.rand((bsz, 1, 1, 1), device=device) < 0.5
+        x = torch.where(hflip, torch.flip(x, dims=(3,)), x)
+        x = torch.where(vflip, torch.flip(x, dims=(2,)), x)
+        gain = torch.empty((bsz, 1, 1, 1), device=device).uniform_(0.92, 1.08)
+        bias = torch.empty((bsz, 1, 1, 1), device=device).uniform_(-0.04, 0.04)
+        x = (x * gain + bias).clamp_(0.0, 1.0)
+
+    mean = torch.tensor([0.485, 0.456, 0.406], device=device).view(1, 3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225], device=device).view(1, 3, 1, 1)
+    return (x - mean) / std
 
 
 def _read_xray_split_rows(
@@ -356,19 +380,25 @@ def prepare_clean_xray_splits(
 
 
 @torch.no_grad()
-def _predict_xray_probs(
-    det: PyTorchMultiLabelCamDetector, loader: DataLoader
+def _predict_xray_probs_from_ram(
+    det: PyTorchMultiLabelCamDetector,
+    val_imgs_u8: torch.Tensor,
+    val_targets: torch.Tensor,
+    batch_size: int = 32,
 ) -> tuple[np.ndarray, np.ndarray]:
     assert det.backbone is not None and det.head is not None
     det.backbone.eval()
     det.head.eval()
-    all_p, all_y = [], []
-    for xb, yb in loader:
-        xb = xb.to(det.device)
-        probs = torch.sigmoid(det.head(det.backbone(xb))).cpu().numpy()
+    use_amp = det.device.type == "cuda"
+    all_p = []
+    for start in range(0, len(val_imgs_u8), batch_size):
+        xb = _normalize_and_gpu_augment(
+            val_imgs_u8[start : start + batch_size], det.device, augment=False
+        )
+        with torch.amp.autocast("cuda", enabled=use_amp):
+            probs = torch.sigmoid(det.head(det.backbone(xb))).float().cpu().numpy()
         all_p.append(probs)
-        all_y.append(yb.numpy())
-    return np.concatenate(all_p, axis=0), np.concatenate(all_y, axis=0)
+    return np.concatenate(all_p, axis=0), val_targets.numpy()
 
 
 def _calibrate_per_class_thresholds(
@@ -423,17 +453,26 @@ def ensure_trained_xray_cam_detector(
     valid_pairs: list[tuple[Path, np.ndarray]],
     models_dir: Path,
     epochs: int = 30,
-    imgsz: int = 640,
+    imgsz: int = 576,
     retrain: bool = False,
 ) -> PyTorchMultiLabelCamDetector:
+    dev = select_torch_device()
+    if dev.type == "cpu":
+        print(
+            "  [WARNING] Running on CPU (not T4 GPU)! Auto-adjusting X-Ray training to imgsz=448, epochs=14. "
+            "For 20x faster runs, set Colab Runtime -> Change runtime type -> T4 GPU."
+        )
+        imgsz = min(imgsz, 448)
+        epochs = min(epochs, 14)
+
     target_pt = models_dir / f"clean_xray_multilabel_cam_{imgsz}_v2.pt"
     pretrained_dir = models_dir / "pretrained"
     if not target_pt.exists() or retrain:
         import copy
 
         print(
-            f"[CleanXRay] Training full-backbone PyTorch ResNet18 Multi-Label + CAM ({imgsz}px, "
-            f"rot/flip aug, {len(train_pairs)} train / {len(valid_pairs)} valid scans, {epochs} epochs)..."
+            f"[CleanXRay] Training full-backbone PyTorch ResNet18 Multi-Label + CAM "
+            f"(device={dev}, {imgsz}px, GPU aug + FP16, {len(train_pairs)} train / {len(valid_pairs)} valid, {epochs} epochs)..."
         )
         det = PyTorchMultiLabelCamDetector(
             defect_classes=XRAY_DEFECT_CLASSES,
@@ -442,12 +481,10 @@ def ensure_trained_xray_cam_detector(
             input_size=imgsz,
         )
         assert det.backbone is not None and det.head is not None
-        train_ds = _XRayMultiLabelDataset(train_pairs, size=imgsz, augment=True)
-        valid_ds = _XRayMultiLabelDataset(valid_pairs, size=imgsz, augment=False)
-        train_loader = DataLoader(train_ds, batch_size=20, shuffle=True, num_workers=0)
-        valid_loader = DataLoader(valid_ds, batch_size=24, shuffle=False, num_workers=0)
+        train_u8, train_y = _preload_xray_tensors_to_ram(train_pairs, size=imgsz)
+        val_u8, val_y = _preload_xray_tensors_to_ram(valid_pairs, size=imgsz)
 
-        pos_counts = np.stack([p[1] for p in train_pairs], axis=0).sum(axis=0)
+        pos_counts = train_y.numpy().sum(axis=0)
         neg_counts = len(train_pairs) - pos_counts
         pos_weight = torch.tensor(
             np.clip(neg_counts / np.maximum(pos_counts, 1.0), 1.0, 3.8),
@@ -457,37 +494,45 @@ def ensure_trained_xray_cam_detector(
         criterion = nn.BCEWithLogitsLoss(pos_weight=pos_weight)
         optimizer = torch.optim.AdamW(
             [
-                {"params": det.backbone.parameters(), "lr": 1.6e-4},
-                {"params": det.head.parameters(), "lr": 5.5e-4},
+                {"params": det.backbone.parameters(), "lr": 1.8e-4},
+                {"params": det.head.parameters(), "lr": 6.0e-4},
             ],
             weight_decay=1e-4,
         )
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=epochs, eta_min=1e-5
         )
+        use_amp = det.device.type == "cuda"
+        scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+        batch_size = 32 if use_amp else 16
 
         best_val_f1 = -1.0
         best_bb_state = copy.deepcopy(det.backbone.state_dict())
         best_hd_state = copy.deepcopy(det.head.state_dict())
         best_thrs: dict[str, float] = {c: 0.48 for c in XRAY_DEFECT_CLASSES}
 
+        t_train0 = time.perf_counter()
         for ep in range(1, epochs + 1):
             det.backbone.train()
             det.head.train()
             total_loss = 0.0
-            for xb, yb in train_loader:
-                xb = xb.to(det.device)
-                yb = yb.to(det.device)
-                optimizer.zero_grad()
-                logits = det.head(det.backbone(xb))
-                loss = criterion(logits, yb)
-                loss.backward()
-                optimizer.step()
-                total_loss += float(loss.item()) * len(xb)
+            perm = torch.randperm(len(train_u8))
+            for start in range(0, len(train_u8), batch_size):
+                idx = perm[start : start + batch_size]
+                xb = _normalize_and_gpu_augment(train_u8[idx], det.device, augment=True)
+                yb = train_y[idx].to(det.device)
+                optimizer.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", enabled=use_amp):
+                    logits = det.head(det.backbone(xb))
+                    loss = criterion(logits, yb)
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+                total_loss += float(loss.item()) * len(idx)
             scheduler.step()
 
-            if ep >= 8 and (ep % 2 == 0 or ep == epochs):
-                vp, vy = _predict_xray_probs(det, valid_loader)
+            if ep >= 6 and (ep % 2 == 0 or ep == epochs):
+                vp, vy = _predict_xray_probs_from_ram(det, val_u8, val_y)
                 thrs_ep, val_f1 = _calibrate_per_class_thresholds(
                     vp, vy, XRAY_DEFECT_CLASSES
                 )
@@ -496,9 +541,10 @@ def ensure_trained_xray_cam_detector(
                     best_bb_state = copy.deepcopy(det.backbone.state_dict())
                     best_hd_state = copy.deepcopy(det.head.state_dict())
                     best_thrs = thrs_ep
-                if ep in (8, 16, 24, epochs):
+                if ep in (6, 14, 22, epochs):
+                    elapsed = time.perf_counter() - t_train0
                     print(
-                        f"  [Epoch {ep:02d}/{epochs:02d}] Loss: {total_loss / len(train_ds):.4f} "
+                        f"  [Epoch {ep:02d}/{epochs:02d} | {elapsed:.1f}s] Loss: {total_loss / len(train_u8):.4f} "
                         f"| Valid Calibrated F1: {val_f1:.2%} (Best: {best_val_f1:.2%})"
                     )
 
