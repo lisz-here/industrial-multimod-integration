@@ -13,6 +13,7 @@ from ind_multimod.bus import DriveFileBus
 from ind_multimod.data.aoi_loader import build_stage1a_validation_strip
 from ind_multimod.data.telemetry_synth import synthesize_stage1a_telemetry
 from ind_multimod.edge import (
+    DebugVisualStore,
     PyTorchFewShotPrototypeDetector,
     SmartTriageConfig,
     SmartTriageRouter,
@@ -108,14 +109,37 @@ def test_end_to_end_pure_pytorch_pipeline(tmp_path: Path) -> None:
     det_pt = detector.save_pt(models_dir / "detector.pt")
     assert det_pt.exists()
 
-    # 3. Edge inference + Smart Triage + DriveFileBus
+    # 3. Edge inference + pixel masks + Smart Triage + DriveFileBus + DebugVisualStore
     router = SmartTriageRouter(SmartTriageConfig(low_ratio_alpha=0.60, high_ratio_beta=1.15))
     bus = DriveFileBus(bus_dir)
+    viz_store = DebugVisualStore(tmp_path)
+    viz_records = []
     for item in strip_manifest:
         im = Image.open(item["image_path"]).convert("RGB")
-        cands = detector.detect(im, candidate_floor_factor=0.55)
+        cands, det_mask = detector.detect_with_mask(im, candidate_floor_factor=0.55)
         anom = patchcore.check(im)
         outcome = router.route(im, cands, anom)
+        saved_viz = viz_store.save_unit_visuals(
+            unit_id=item["unit_id"],
+            triage_level=outcome.triage_level,
+            raw_img=im,
+            detections=outcome.active_detections,
+            detector_mask=det_mask,
+            anomaly=anom,
+            gt_verdict=item["ground_truth_verdict"],
+            gt_class=item["ground_truth_class"],
+            edge_verdict=outcome.edge_verdict,
+        )
+        assert saved_viz["annotated_mask"].exists()
+        assert saved_viz["anomaly_mask"].exists()
+        assert saved_viz["panel"].exists()
+        viz_records.append(
+            {
+                "unit_id": item["unit_id"],
+                "triage_level": outcome.triage_level,
+                "panel_path": str(saved_viz["panel"]),
+            }
+        )
         ev = InspectionEvent(
             unit_id=item["unit_id"],
             strip_id=item["strip_id"],
@@ -148,6 +172,10 @@ def test_end_to_end_pure_pytorch_pipeline(tmp_path: Path) -> None:
 
     events_parquet = bus.flush_parquet()
     assert events_parquet.exists()
+    edge_grid = viz_store.render_edge_summary_grid(
+        viz_records, reports_dir / "edge_intermediate_masks_grid.png"
+    )
+    assert edge_grid.exists()
     bw = bus.summarize_bandwidth()
     assert bw.total_units == 24
     assert bw.total_raw_image_bytes > 0

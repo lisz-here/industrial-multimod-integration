@@ -168,6 +168,33 @@ class EdgeDetector(ABC):
     ) -> list[DetectionBox]:
         """Return candidate detections down to `candidate_floor_factor * class_threshold`."""
 
+    def detect_with_mask(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.50,
+        candidate_floor_factor: float = 0.60,
+    ) -> tuple[list[DetectionBox], np.ndarray | None]:
+        """Return `(detections, pixel_mask)` where `pixel_mask` is (H, W) float32 in [0, 1]."""
+        dets = self.detect(
+            img,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
+        if not dets:
+            return dets, None
+        w, h = img.size
+        mask = np.zeros((h, w), dtype=np.float32)
+        for d in dets:
+            x0, y0, x1, y1 = (
+                max(0, int(round(d.box[0]))),
+                max(0, int(round(d.box[1]))),
+                min(w, int(round(d.box[2]))),
+                min(h, int(round(d.box[3]))),
+            )
+            if x1 > x0 and y1 > y0:
+                mask[y0:y1, x0:x1] = np.maximum(mask[y0:y1, x0:x1], float(d.score))
+        return dets, mask
+
 
 class PyTorchYoloDetector(EdgeDetector):
     """Native PyTorch Ultralytics YOLO (.pt) detector backed by persistent Drive weight cache."""
@@ -284,6 +311,45 @@ class PyTorchYoloDetector(EdgeDetector):
             )
         results.sort(key=lambda d: d.threshold_ratio, reverse=True)
         return results
+
+    def detect_with_mask(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.45,
+        candidate_floor_factor: float = 0.60,
+    ) -> tuple[list[DetectionBox], np.ndarray | None]:
+        """Extract native YOLO-Seg pixel masks if present, else box region masks."""
+        rgb = to_rgb8(img)
+        orig_w, orig_h = rgb.size
+        dets = self.detect(
+            rgb,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
+        # Check if underlying Ultralytics model outputs segmentation masks (e.g. yolo11n-seg.pt)
+        min_thr = min([default_threshold, *self.class_thresholds.values()])
+        preds = self.model.predict(
+            rgb,
+            conf=max(0.03, float(min_thr * candidate_floor_factor)),
+            device=str(self.device),
+            verbose=False,
+        )[0]
+        if getattr(preds, "masks", None) is not None and preds.masks is not None:
+            m_data = preds.masks.data.detach().cpu()  # (N, Hm, Wm)
+            if m_data.numel() > 0:
+                up = F.interpolate(
+                    m_data.unsqueeze(1).float(),
+                    size=(orig_h, orig_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ).squeeze(1)
+                merged = up.max(dim=0).values.clamp(0.0, 1.0).numpy()
+                return dets, merged
+        return super().detect_with_mask(
+            rgb,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
 
 
 class PyTorchYoloWorldDetector(PyTorchYoloDetector):
@@ -500,3 +566,35 @@ class PyTorchFewShotPrototypeDetector(EdgeDetector):
                 threshold_ratio=round(raw_conf / max(thr, 1e-6), 4),
             )
         ]
+
+    @torch.no_grad()
+    def detect_with_mask(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.68,
+        candidate_floor_factor: float = 0.60,
+    ) -> tuple[list[DetectionBox], np.ndarray | None]:
+        """Return detections plus full-resolution upsampled spatial deviation mask in [0, 1]."""
+        rgb = to_rgb8(img)
+        orig_w, orig_h = rgb.size
+        dets = self.detect(
+            rgb,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
+        fmap = self.extract_feature_map(rgb)
+        assert self.good_spatial_proto is not None
+        diff_map = (1.0 - (fmap * self.good_spatial_proto).sum(dim=-1)).clamp(min=0.0)
+        up_diff = (
+            F.interpolate(
+                diff_map.unsqueeze(0).unsqueeze(0),
+                size=(orig_h, orig_w),
+                mode="bilinear",
+                align_corners=False,
+            )[0, 0]
+            .cpu()
+            .numpy()
+        )
+        # Normalize salient region above background floor (0.045) into [0, 1] pixel mask
+        norm_mask = np.clip((up_diff - 0.045) / max(float(up_diff.max()) - 0.045, 0.10), 0.0, 1.0)
+        return dets, norm_mask.astype(np.float32)

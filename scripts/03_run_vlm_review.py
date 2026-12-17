@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import pandas as pd
 
 from ind_multimod.bus import DriveFileBus
+from ind_multimod.edge import DebugVisualStore
 from ind_multimod.schemas import VLMReviewResult
 from ind_multimod.vlm import WireBondVLMReviewer, create_vlm_provider_from_env
 
@@ -84,6 +85,31 @@ def run_step03(workspace: Path, workers: int = 3) -> None:
 
     bus.apply_vlm_reviews(reviews)
     print(f"[Step 03] Backfilled {len(reviews)} VLM reviews into {bus.events_parquet}")
+
+    if reviews:
+        viz_store = DebugVisualStore(workspace)
+        grid_items = []
+        for uid, _, _, row in tasks:
+            if uid in reviews:
+                rev = reviews[uid]
+                grid_items.append(
+                    {
+                        "unit_id": uid,
+                        "image_path": str(
+                            row["uncertain_overlay_path"] or row["uncertain_raw_path"]
+                        ),
+                        "edge_verdict": str(row["edge_verdict"]),
+                        "vlm_verdict": rev.final_verdict,
+                        "refined_class": rev.refined_defect_class,
+                        "false_alarm_type": rev.false_alarm_type,
+                        "gt_verdict": str(row.get("ground_truth_verdict") or "?"),
+                        "gt_class": str(row.get("ground_truth_class") or "?"),
+                    }
+                )
+        vlm_grid = viz_store.render_vlm_review_grid(
+            grid_items, workspace / "reports" / "vlm_reviewed_masks_grid.png"
+        )
+        print(f"[Step 03] Saved VLM reviewed mask contact sheet -> {vlm_grid}")
 
 
 def main() -> None:

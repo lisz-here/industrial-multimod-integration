@@ -16,6 +16,7 @@ from PIL import Image
 from ind_multimod.bus import DriveFileBus
 from ind_multimod.data import resolve_manifest_image_path
 from ind_multimod.edge import (
+    DebugVisualStore,
     EdgeDetector,
     PyTorchFewShotPrototypeDetector,
     PyTorchYoloDetector,
@@ -67,6 +68,7 @@ def run_step02(
     alpha: float = 0.65,
     beta: float = 1.15,
     pretrained_backbone: bool = True,
+    save_debug_visuals: bool = True,
 ) -> None:
     manifest_path = workspace / "datasets" / "stage1a_aoi" / "stage1a_strip_manifest.json"
     if not manifest_path.exists():
@@ -92,6 +94,8 @@ def run_step02(
     )
     bus = DriveFileBus(workspace / "triage_bus")
     bus.reset()
+    viz_store = DebugVisualStore(workspace) if save_debug_visuals else None
+    viz_records: list[dict] = []
 
     print(
         f"[Step 02] Running PyTorch Edge Simulation ({detector.name} + PatchCore) on {len(manifest)} units..."
@@ -103,11 +107,35 @@ def run_step02(
         img_path = resolve_manifest_image_path(ds_dir, item)
         img = Image.open(img_path).convert("RGB")
         t0 = time.perf_counter()
-        candidates = detector.detect(img, candidate_floor_factor=min(0.55, alpha))
+        candidates, det_mask = detector.detect_with_mask(
+            img, candidate_floor_factor=min(0.55, alpha)
+        )
         anom = patchcore.check(img)
         outcome = router.route(img, candidates, anom)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         latencies.append(latency_ms)
+
+        if viz_store is not None:
+            saved_viz = viz_store.save_unit_visuals(
+                unit_id=item["unit_id"],
+                triage_level=outcome.triage_level,
+                raw_img=img,
+                detections=outcome.active_detections,
+                detector_mask=det_mask,
+                anomaly=anom,
+                gt_verdict=item.get("ground_truth_verdict"),
+                gt_class=item.get("ground_truth_class"),
+                edge_verdict=outcome.edge_verdict,
+            )
+            if outcome.triage_level == "UNCERTAIN":
+                outcome.overlay_image = Image.open(saved_viz["annotated_mask"]).convert("RGB")
+            viz_records.append(
+                {
+                    "unit_id": item["unit_id"],
+                    "triage_level": outcome.triage_level,
+                    "panel_path": str(saved_viz["panel"]),
+                }
+            )
 
         w, h = img.size
         ev = InspectionEvent(
@@ -148,6 +176,12 @@ def run_step02(
     summary_path.write_text(
         json.dumps(summary.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8"
     )
+    if viz_store is not None and viz_records:
+        grid_path = viz_store.render_edge_summary_grid(
+            viz_records, reports_dir / "edge_intermediate_masks_grid.png"
+        )
+        print(f"[Step 02] Saved per-unit Annotated+Mask visuals -> {viz_store.root}")
+        print(f"[Step 02] Saved 3-panel intermediate inspection grid -> {grid_path}")
 
     avg_lat = sum(latencies) / max(len(latencies), 1)
     print(f"[Step 02] Persisted events Parquet -> {parquet_path}")
@@ -174,6 +208,11 @@ def main() -> None:
     parser.add_argument("--alpha", type=float, default=0.65)
     parser.add_argument("--beta", type=float, default=1.15)
     parser.add_argument("--no-pretrained", action="store_true")
+    parser.add_argument(
+        "--no-debug-visuals",
+        action="store_true",
+        help="Disable saving per-unit annotated mask & heatmap overlays to debug_visuals/.",
+    )
     args = parser.parse_args()
     run_step02(
         workspace=args.workspace,
@@ -182,6 +221,7 @@ def main() -> None:
         alpha=args.alpha,
         beta=args.beta,
         pretrained_backbone=not args.no_pretrained,
+        save_debug_visuals=not args.no_debug_visuals,
     )
 
 
