@@ -1,0 +1,370 @@
+"""Pluggable VLM reviewer for ambiguous wire-bond detections and unseen PatchCore anomalies."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from typing import Any
+
+import httpx
+import numpy as np
+from PIL import Image
+
+from ..schemas import VLMReviewResult
+
+PROMPT_VERSION = "wb-v1.0"
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    """Robustly parse JSON object from VLM response (handles markdown code fences)."""
+    cleaned = raw_text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    else:
+        brace = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if brace:
+            cleaned = brace.group(0)
+    return json.loads(cleaned)
+
+
+def build_wirebond_review_prompt(context: dict[str, Any]) -> str:
+    """Build semiconductor packaging domain prompt for Optical AOI (1A) and X-Ray AXI (1B)."""
+    station = context.get("station_type", "AOI_OPTICAL")
+    imaging_guide = (
+        "当前为【塑封前光学显微 AOI】图像。请重点区分：金属焊盘镜面高光反光（pad_specular_glare）、"
+        "银胶正常纹理（silver_epoxy_texture）等伪缺陷，与真实的断线（broken_wire）、漏焊（missing_wire）、"
+        "第一焊点金球脱焊/偏心（lifted_ball / off_center_ball）、第二焊点鱼尾翘起（lifted_stitch）、"
+        "冲丝/塌丝（wire_sweep / sagging_loop）或未知晶粒表面异物/划伤（die_surface_contamination）。"
+        if station == "AOI_OPTICAL"
+        else "当前为【塑封后 X-Ray 透视 AXI】图像。请重点区分：多层三维金线弧度在二维投影下的正常空间交叉"
+        "（xray_wire_crossing_projection），与真实物理碰线短路（wire_touch）、模流冲丝（wire_sweep）及金球颈部断裂（broken_ball_neck）。"
+    )
+    return (
+        "你是资深半导体后道封测（OSAT）引线键合（Wire Bonding）失效分析与视觉质检专家。\n"
+        f"{imaging_guide}\n\n"
+        "【边缘端初筛与机台实时工况上下文】:\n"
+        f"{json.dumps(context, ensure_ascii=False, indent=2)}\n\n"
+        "请仔细观察图像（图中橙色/红色框为边缘轻量模型低置信度候选区，青色圆圈为 PatchCore 未知异常峰值区），"
+        "仅输出严格合法的 JSON 对象，字段如下：\n"
+        "{\n"
+        '  "is_real_defect": true 或 false,\n'
+        '  "final_verdict": "NG" 或 "OK",\n'
+        '  "refined_defect_class": "good 或具体缺陷英文类名(如 lifted_stitch, broken_wire, wire_sweep, die_surface_contamination 等)",\n'
+        '  "severity": "NONE" | "MINOR" | "MAJOR" | "CRITICAL",\n'
+        '  "false_alarm_type": "若为误报填写伪缺陷类型(如 pad_specular_glare / xray_wire_crossing_projection)，否则填 none",\n'
+        '  "visual_evidence": "一句话描述视觉形态判据（中文）",\n'
+        '  "suspected_process_cause": "结合机台参数推测最可能的封测工艺诱因（中文）",\n'
+        '  "recommended_action": "给产线设备工程师的处置建议（中文）"\n'
+        "}"
+    )
+
+
+class DriveVLMCache:
+    """Append-only JSONL cache on Google Drive keyed by (image_sha256, prompt_version, provider)."""
+
+    def __init__(self, cache_file: str | Path) -> None:
+        self.cache_file = Path(cache_file)
+        self.cache_file.parent.mkdir(parents=True, exist_ok=True)
+        self._entries: dict[str, dict[str, Any]] = {}
+        if self.cache_file.exists():
+            for line in self.cache_file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rec = json.loads(line)
+                    self._entries[rec["cache_key"]] = rec["result"]
+
+    @staticmethod
+    def make_key(image_bytes: bytes, provider_name: str) -> str:
+        digest = hashlib.sha256(image_bytes).hexdigest()[:24]
+        return f"{PROMPT_VERSION}:{provider_name}:{digest}"
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        return self._entries.get(key)
+
+    def put(self, key: str, result: dict[str, Any]) -> None:
+        self._entries[key] = result
+        with self.cache_file.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({"cache_key": key, "result": result}, ensure_ascii=False)
+                + "\n"
+            )
+
+
+class VLMProvider(ABC):
+    """Abstract multimodal model client."""
+
+    provider_name: str
+
+    @abstractmethod
+    def analyze_image(
+        self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Return parsed JSON dictionary matching VLMReviewResult fields."""
+
+
+class OpenAICompatibleVLMProvider(VLMProvider):
+    """Works with OpenAI, Qwen-VL/DashScope, Gemini OpenAI-compat, vLLM, OpenRouter, Ollama."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        base_url: str = "https://api.openai.com/v1",
+        timeout: float = 90.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.provider_name = f"openai_compat:{model}"
+
+    def analyze_image(
+        self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        payload = {
+            "model": self.model,
+            "temperature": 0.1,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime_type};base64,{b64}"},
+                        },
+                    ],
+                }
+            ],
+        }
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.post(
+                f"{self.base_url}/chat/completions", json=payload, headers=headers
+            )
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"]
+        return _extract_json_object(content)
+
+
+class GeminiRESTVLMProvider(VLMProvider):
+    """Zero-SDK direct REST client for Google Gemini multimodal models."""
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        timeout: float = 90.0,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+        self.provider_name = f"gemini:{model}"
+
+    def analyze_image(
+        self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{self.model}:generateContent?key={self.api_key}"
+        )
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {"inline_data": {"mime_type": mime_type, "data": b64}},
+                    ]
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "responseMimeType": "application/json",
+            },
+        }
+        with httpx.Client(timeout=self.timeout) as client:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+        return _extract_json_object(text)
+
+
+class HeuristicMockVLMProvider(VLMProvider):
+    """Offline fallback VLM simulator using image pixel statistics + machine telemetry cues.
+
+    Allows running the complete 4-notebook Colab validation loop immediately before live API
+    credentials are injected, while realistically modeling VLM semantic review behavior.
+    """
+
+    provider_name = "offline_heuristic_mock_vlm"
+
+    def analyze_image(
+        self, image_bytes: bytes, mime_type: str, prompt: str, context: dict[str, Any]
+    ) -> dict[str, Any]:
+        import io
+
+        im = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        arr = np.asarray(im, dtype=np.float32)
+        gray = arr.mean(axis=2)
+
+        top_cls = str(context.get("top_defect_class", "unknown_anomaly"))
+        top_score = float(context.get("top_defect_score", 0.0))
+        triage_reason = str(context.get("triage_reason", ""))
+        cap_count = int(context.get("capillary_touch_count", 20000))
+        usg_power = float(context.get("usg_power_mw", 95.0))
+        stage_temp = float(context.get("stage_temp_c", 175.0))
+
+        # Check for extreme bright saturated ellipse hotspot typical of specular pad glare
+        bright_ratio = float((gray > 244.0).mean())
+        dark_cluster_ratio = float((gray < 24.0).mean())
+
+        if triage_reason.startswith("unknown_patchcore_anomaly"):
+            # Distinguish specular glare hotspot vs true foreign particle / die scratch
+            if bright_ratio > 0.0018 and dark_cluster_ratio < 0.015:
+                return {
+                    "is_real_defect": False,
+                    "final_verdict": "OK",
+                    "refined_defect_class": "good",
+                    "severity": "NONE",
+                    "false_alarm_type": "pad_specular_glare",
+                    "visual_evidence": "高异常分区域呈现规则高饱和镜面亮斑，金线连续且焊球轮廓完整，属同轴光源焊盘反光伪缺陷。",
+                    "suspected_process_cause": "光学显微镜同轴照明局部反光，非键合工艺失效。",
+                    "recommended_action": "无需停机剔除；建议微调偏振片角度或降低同轴光增益。",
+                }
+            return {
+                "is_real_defect": True,
+                "final_verdict": "NG",
+                "refined_defect_class": "die_surface_contamination",
+                "severity": "MAJOR",
+                "false_alarm_type": "none",
+                "visual_evidence": "晶粒有源区表面可见明显深色不规则异物颗粒伴随放射状划痕，超出常规 8 类引线缺陷范畴。",
+                "suspected_process_cause": "固晶/装片夹具微尘掉落或吸嘴划伤晶粒钝化层。",
+                "recommended_action": "隔离当前条带进行高倍镜复检，清洁固晶吸嘴与焊线工作台负压除尘通道。",
+            }
+
+        # Borderline primary detector box review
+        if bright_ratio > 0.0022 and top_score < 0.52:
+            return {
+                "is_real_defect": False,
+                "final_verdict": "OK",
+                "refined_defect_class": "good",
+                "severity": "NONE",
+                "false_alarm_type": "pad_specular_glare",
+                "visual_evidence": f"候选框 ({top_cls}) 紧邻高反光焊盘边缘，线弧与焊点形态正常，判定为反光伪影误触发。",
+                "suspected_process_cause": "金属铝垫镜面反光干扰边缘小模型特征提取。",
+                "recommended_action": "放行良品，可将该反光负样本回流至下一版训练集。",
+            }
+
+        # Real borderline wire-bond defect rescued / confirmed with equipment telemetry correlation
+        if cap_count > 44000 or usg_power < 83.0:
+            cause = (
+                f"劈刀累计打线已达 {cap_count} 次（超警戒阈值）且超声功率偏低 ({usg_power:.1f} mW)，"
+                "导致第二焊点鱼尾键合能量不足产生翘起/偏心。"
+            )
+            action = "立即安排该机台更换陶瓷劈刀（Capillary）并执行超声换能器阻抗校准。"
+        elif stage_temp > 188.0:
+            cause = (
+                f"加热台温度偏高 ({stage_temp:.1f} °C) 引发金线热软化及局部气流扰动，导致线弧塌陷或偏移。"
+            )
+            action = "检查加热块温控热电偶闭环及保护气吹气流量稳定性。"
+        else:
+            cause = "偶发性引线张力波动或焊盘表面轻微氧化导致键合不良。"
+            action = "剔除当前不良单元并抽检同条带相邻芯片拉力/推球强度。"
+
+        refined = top_cls if top_cls not in ("good", "unknown_anomaly") else "lifted_stitch"
+        return {
+            "is_real_defect": True,
+            "final_verdict": "NG",
+            "refined_defect_class": refined,
+            "severity": "MAJOR" if refined in ("lifted_stitch", "sagging_loop", "wire_sweep") else "CRITICAL",
+            "false_alarm_type": "none",
+            "visual_evidence": f"局部放大可见明确 {refined} 形态特征，焊点结合面或金线连续性异常，确认为真实缺陷。",
+            "suspected_process_cause": cause,
+            "recommended_action": action,
+        }
+
+
+def create_vlm_provider_from_env() -> VLMProvider:
+    """Auto-configure VLMProvider from environment variables or fall back to offline Mock."""
+    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    openai_key = os.environ.get("VLM_API_KEY", "").strip() or os.environ.get(
+        "OPENAI_API_KEY", ""
+    ).strip()
+    base_url = os.environ.get("VLM_BASE_URL", "https://api.openai.com/v1").strip()
+    model = os.environ.get("VLM_MODEL", "").strip()
+
+    if openai_key:
+        return OpenAICompatibleVLMProvider(
+            api_key=openai_key,
+            model=model or "gpt-4o-mini",
+            base_url=base_url,
+        )
+    if gemini_key:
+        return GeminiRESTVLMProvider(
+            api_key=gemini_key,
+            model=model or "gemini-2.5-flash",
+        )
+    return HeuristicMockVLMProvider()
+
+
+class WireBondVLMReviewer:
+    """High-level coordinator running VLM semantic review with Drive JSONL caching."""
+
+    def __init__(self, provider: VLMProvider, cache_path: str | Path) -> None:
+        self.provider = provider
+        self.cache = DriveVLMCache(cache_path)
+
+    def review_uncertain_unit(
+        self,
+        unit_id: str,
+        image_path: str | Path,
+        context: dict[str, Any],
+    ) -> VLMReviewResult:
+        img_file = Path(image_path)
+        img_bytes = img_file.read_bytes()
+        mime = "image/png" if img_file.suffix.lower() == ".png" else "image/jpeg"
+        key = self.cache.make_key(img_bytes, self.provider.provider_name)
+
+        cached_dict = self.cache.get(key)
+        if cached_dict is not None:
+            return VLMReviewResult(
+                unit_id=unit_id,
+                is_real_defect=bool(cached_dict["is_real_defect"]),
+                final_verdict=cached_dict["final_verdict"],
+                refined_defect_class=str(cached_dict["refined_defect_class"]),
+                severity=cached_dict["severity"],
+                false_alarm_type=str(cached_dict["false_alarm_type"]),
+                visual_evidence=str(cached_dict["visual_evidence"]),
+                suspected_process_cause=str(cached_dict["suspected_process_cause"]),
+                recommended_action=str(cached_dict["recommended_action"]),
+                provider_name=self.provider.provider_name,
+                cached=True,
+            )
+
+        prompt = build_wirebond_review_prompt(context)
+        parsed = self.provider.analyze_image(img_bytes, mime, prompt, context)
+        self.cache.put(key, parsed)
+
+        return VLMReviewResult(
+            unit_id=unit_id,
+            is_real_defect=bool(parsed.get("is_real_defect", True)),
+            final_verdict="NG" if parsed.get("final_verdict") == "NG" else "OK",
+            refined_defect_class=str(parsed.get("refined_defect_class", "unknown")),
+            severity=parsed.get("severity", "MAJOR"),
+            false_alarm_type=str(parsed.get("false_alarm_type", "none")),
+            visual_evidence=str(parsed.get("visual_evidence", "")),
+            suspected_process_cause=str(parsed.get("suspected_process_cause", "")),
+            recommended_action=str(parsed.get("recommended_action", "")),
+            provider_name=self.provider.provider_name,
+            cached=False,
+        )
