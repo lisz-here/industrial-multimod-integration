@@ -29,7 +29,7 @@ def run_step03(workspace: Path) -> None:
     merged = events_df.merge(telemetry_df, on="unit_id", suffixes=("", "_telem"))
 
     uncertain_df = merged[merged["triage_level"] == "UNCERTAIN"]
-    provider = create_vlm_provider_from_env()
+    provider = create_vlm_provider_from_env(workspace=workspace)
     reviewer = WireBondVLMReviewer(
         provider=provider,
         cache_path=workspace / "vlm_cache" / "reviews.jsonl",

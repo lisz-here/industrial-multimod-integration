@@ -18,6 +18,21 @@ from PIL import Image
 from ..schemas import VLMReviewResult
 
 PROMPT_VERSION = "wb-v1.0"
+DEFAULT_VLM_BASE_URL = "https://mapi.szsuanli.com/v1"
+DEFAULT_VLM_MODEL = "qwen3-vl-plus"
+
+
+def _load_env_file_if_exists(env_path: Path) -> dict[str, str]:
+    loaded: dict[str, str] = {}
+    if not env_path.exists():
+        return loaded
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        loaded[k.strip()] = v.strip().strip("'\"")
+    return loaded
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -294,19 +309,32 @@ class HeuristicMockVLMProvider(VLMProvider):
         }
 
 
-def create_vlm_provider_from_env() -> VLMProvider:
-    """Auto-configure VLMProvider from environment variables or fall back to offline Mock."""
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    openai_key = os.environ.get("VLM_API_KEY", "").strip() or os.environ.get(
-        "OPENAI_API_KEY", ""
-    ).strip()
-    base_url = os.environ.get("VLM_BASE_URL", "https://api.openai.com/v1").strip()
-    model = os.environ.get("VLM_MODEL", "").strip()
+def create_vlm_provider_from_env(
+    workspace: str | Path | None = None,
+) -> VLMProvider:
+    """Auto-configure VLMProvider from env vars or private Drive `vlm_config.env`."""
+    file_vars: dict[str, str] = {}
+    if workspace is not None:
+        ws = Path(workspace)
+        for candidate in (ws / "vlm_config.env", ws / ".env"):
+            file_vars.update(_load_env_file_if_exists(candidate))
+
+    def _cfg(*keys: str, default: str = "") -> str:
+        for k in keys:
+            val = os.environ.get(k, "").strip() or file_vars.get(k, "").strip()
+            if val:
+                return val
+        return default
+
+    openai_key = _cfg("LLM_API_KEY", "VLM_API_KEY", "OPENAI_API_KEY")
+    gemini_key = _cfg("GEMINI_API_KEY")
+    base_url = _cfg("LLM_BASE_URL", "VLM_BASE_URL", default=DEFAULT_VLM_BASE_URL)
+    model = _cfg("LLM_MODEL", "VLM_MODEL", default=DEFAULT_VLM_MODEL)
 
     if openai_key:
         return OpenAICompatibleVLMProvider(
             api_key=openai_key,
-            model=model or "gpt-4o-mini",
+            model=model,
             base_url=base_url,
         )
     if gemini_key:
