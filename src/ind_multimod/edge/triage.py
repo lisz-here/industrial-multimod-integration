@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from PIL import Image, ImageDraw
 
 from ..schemas import DetectionBox, TriageLevel
-from .anomaly import AnomalyCheckOutput
-from .detector import to_rgb8
+
+if TYPE_CHECKING:
+    from .anomaly import AnomalyCheckOutput
+
+
+def to_rgb8(img: Image.Image) -> Image.Image:
+    return img if img.mode == "RGB" else img.convert("RGB")
 
 
 @dataclass

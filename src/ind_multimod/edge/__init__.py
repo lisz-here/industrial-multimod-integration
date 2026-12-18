@@ -1,35 +1,49 @@
-"""Pure-PyTorch edge inference and smart triage components (zero ONNX dependency)."""
+"""Edge inference and smart triage components (supports zero-PyTorch ONNX mode on Raspberry Pi)."""
 
-from .anomaly import AnomalyCheckOutput, TorchvisionPatchCoreChecker
-from .detector import (
-    EdgeDetector,
-    PyTorchFewShotPrototypeDetector,
-    PyTorchMultiLabelCamDetector,
-    PyTorchYoloDetector,
-    PyTorchYoloWorldDetector,
-    ensure_all_pretrained_weights_on_drive,
-)
+from .onnx_edge import OnnxMultiLabelCamDetector, OnnxYoloEdgeDetector
 from .triage import SmartTriageConfig, SmartTriageRouter, TriageOutcome
-from .visualizer import (
-    DebugVisualStore,
-    render_annotated_mask_overlay,
-    render_anomaly_heatmap_overlay,
-    render_three_panel_inspection_card,
-)
 
 __all__ = [
-    "AnomalyCheckOutput",
-    "DebugVisualStore",
-    "EdgeDetector",
-    "PyTorchFewShotPrototypeDetector",
-    "PyTorchYoloDetector",
-    "PyTorchYoloWorldDetector",
+    "OnnxMultiLabelCamDetector",
+    "OnnxYoloEdgeDetector",
     "SmartTriageConfig",
     "SmartTriageRouter",
-    "TorchvisionPatchCoreChecker",
     "TriageOutcome",
-    "ensure_all_pretrained_weights_on_drive",
-    "render_annotated_mask_overlay",
-    "render_anomaly_heatmap_overlay",
-    "render_three_panel_inspection_card",
 ]
+
+try:
+    from .anomaly import AnomalyCheckOutput, TorchvisionPatchCoreChecker
+    from .detector import (
+        EdgeDetector,
+        PyTorchFewShotPrototypeDetector,
+        PyTorchMultiLabelCamDetector,
+        PyTorchYoloDetector,
+        PyTorchYoloWorldDetector,
+        ensure_all_pretrained_weights_on_drive,
+    )
+    from .visualizer import (
+        DebugVisualStore,
+        render_annotated_mask_overlay,
+        render_anomaly_heatmap_overlay,
+        render_three_panel_inspection_card,
+    )
+
+    __all__.extend(
+        [
+            "AnomalyCheckOutput",
+            "DebugVisualStore",
+            "EdgeDetector",
+            "PyTorchFewShotPrototypeDetector",
+            "PyTorchMultiLabelCamDetector",
+            "PyTorchYoloDetector",
+            "PyTorchYoloWorldDetector",
+            "TorchvisionPatchCoreChecker",
+            "ensure_all_pretrained_weights_on_drive",
+            "render_annotated_mask_overlay",
+            "render_anomaly_heatmap_overlay",
+            "render_three_panel_inspection_card",
+        ]
+    )
+except ImportError:
+    # Zero-PyTorch lightweight runtime (e.g. Raspberry Pi with only onnxruntime + numpy + Pillow)
+    pass
