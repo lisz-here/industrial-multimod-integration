@@ -109,16 +109,24 @@ class OnnxYoloEdgeDetector:
         tensor = arr.transpose(2, 0, 1)[None]
         return tensor, scale, pad_x, pad_y
 
-    def detect(
+    def detect_timed(
         self,
         img: Image.Image,
         default_threshold: float = 0.25,
         candidate_floor_factor: float = 0.50,
-    ) -> list[DetectionBox]:
+    ) -> tuple[list[DetectionBox], dict[str, float]]:
+        """Run detection and return `(detections, {'preprocess_ms', 'infer_ms', 'postprocess_ms'})`."""
+        import time
+
+        t0 = time.perf_counter()
         rgb = _to_rgb8(img)
         orig_w, orig_h = rgb.size
         x, scale, pad_x, pad_y = self._letterbox(rgb)
+        t1 = time.perf_counter()
+
         out = self.session.run(None, {self.input_name: x})[0]
+        t2 = time.perf_counter()
+
         # Ultralytics YOLO11 ONNX output shape: (1, 4 + num_classes, num_anchors)
         preds = out[0].T  # (N, 4 + C)
         boxes_xywh = preds[:, :4]
@@ -130,7 +138,12 @@ class OnnxYoloEdgeDetector:
         floor = float(min_thr * candidate_floor_factor)
         mask = scores >= floor
         if not mask.any():
-            return []
+            t3 = time.perf_counter()
+            return [], {
+                "preprocess_ms": (t1 - t0) * 1000.0,
+                "infer_ms": (t2 - t1) * 1000.0,
+                "postprocess_ms": (t3 - t2) * 1000.0,
+            }
 
         boxes_xywh = boxes_xywh[mask]
         scores = scores[mask]
@@ -176,7 +189,25 @@ class OnnxYoloEdgeDetector:
                 )
             )
         results.sort(key=lambda d: d.threshold_ratio, reverse=True)
-        return results
+        t3 = time.perf_counter()
+        return results, {
+            "preprocess_ms": (t1 - t0) * 1000.0,
+            "infer_ms": (t2 - t1) * 1000.0,
+            "postprocess_ms": (t3 - t2) * 1000.0,
+        }
+
+    def detect(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.25,
+        candidate_floor_factor: float = 0.50,
+    ) -> list[DetectionBox]:
+        dets, _ = self.detect_timed(
+            img,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
+        return dets
 
 
 class OnnxMultiLabelCamDetector:
@@ -213,16 +244,24 @@ class OnnxMultiLabelCamDetector:
         norm = (arr - mean) / std
         return norm.transpose(2, 0, 1)[None]
 
-    def detect(
+    def detect_timed(
         self,
         img: Image.Image,
         default_threshold: float = 0.50,
         candidate_floor_factor: float = 0.55,
-    ) -> list[DetectionBox]:
+    ) -> tuple[list[DetectionBox], dict[str, float]]:
+        """Run detection and return `(detections, {'preprocess_ms', 'infer_ms', 'postprocess_ms'})`."""
+        import time
+
+        t0 = time.perf_counter()
         rgb = _to_rgb8(img)
         orig_w, orig_h = rgb.size
         x = self._preprocess(rgb)
+        t1 = time.perf_counter()
+
         logits_out, fmap_out = self.session.run(None, {self.input_name: x})
+        t2 = time.perf_counter()
+
         logits = logits_out[0]
         probs = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
         fmap = fmap_out[0]  # (512, Hf, Wf)
@@ -262,4 +301,22 @@ class OnnxMultiLabelCamDetector:
                 )
             )
         results.sort(key=lambda d: d.threshold_ratio, reverse=True)
-        return results
+        t3 = time.perf_counter()
+        return results, {
+            "preprocess_ms": (t1 - t0) * 1000.0,
+            "infer_ms": (t2 - t1) * 1000.0,
+            "postprocess_ms": (t3 - t2) * 1000.0,
+        }
+
+    def detect(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.50,
+        candidate_floor_factor: float = 0.55,
+    ) -> list[DetectionBox]:
+        dets, _ = self.detect_timed(
+            img,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
+        return dets
