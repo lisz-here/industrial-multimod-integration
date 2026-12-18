@@ -63,6 +63,17 @@ def _per_class_nms_np(
     return np.array(sorted(keep), dtype=np.int64)
 
 
+def _select_ort_providers() -> list[str]:
+    """Prefer XNNPACK (ARM NEON / SIMD acceleration) when compiled into onnxruntime."""
+    avail = ort.get_available_providers()
+    providers: list[str] = []
+    if "XNNPACKExecutionProvider" in avail:
+        providers.append("XNNPACKExecutionProvider")
+    if "CPUExecutionProvider" in avail:
+        providers.append("CPUExecutionProvider")
+    return providers or avail
+
+
 class OnnxYoloEdgeDetector:
     """Pure ONNX Runtime YOLO11/YOLOv8 detector for Raspberry Pi CPU."""
 
@@ -90,7 +101,7 @@ class OnnxYoloEdgeDetector:
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         so.log_severity_level = 3
         self.session = ort.InferenceSession(
-            str(self.model_path), sess_options=so, providers=["CPUExecutionProvider"]
+            str(self.model_path), sess_options=so, providers=_select_ort_providers()
         )
         self.input_name = self.session.get_inputs()[0].name
 
@@ -232,7 +243,7 @@ class OnnxMultiLabelCamDetector:
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         so.log_severity_level = 3
         self.session = ort.InferenceSession(
-            str(self.model_path), sess_options=so, providers=["CPUExecutionProvider"]
+            str(self.model_path), sess_options=so, providers=_select_ort_providers()
         )
         self.input_name = self.session.get_inputs()[0].name
 

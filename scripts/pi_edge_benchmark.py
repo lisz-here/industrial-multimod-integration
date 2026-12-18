@@ -38,6 +38,11 @@ from ind_multimod.edge.onnx_edge import (
 )
 from ind_multimod.edge.triage import SmartTriageConfig, SmartTriageRouter
 
+try:
+    from ind_multimod.edge.ncnn_edge import NcnnYoloEdgeDetector
+except ImportError:
+    NcnnYoloEdgeDetector = None  # type: ignore[assignment,misc]
+
 
 def _wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     if n <= 0:
@@ -289,10 +294,15 @@ def _benchmark_detector(
             "ok_pass": cs["ok_missed"],
         }
 
+    size_bytes = getattr(
+        detector,
+        "size_bytes",
+        detector.model_path.stat().st_size if detector.model_path.is_file() else 0,
+    )
     summary = {
         "track": track.upper(),
         "model": detector.model_path.name,
-        "size_mb": round(detector.model_path.stat().st_size / (1024.0 * 1024.0), 2),
+        "size_mb": round(size_bytes / (1024.0 * 1024.0), 2),
         "units": len(items),
         "tp": tp,
         "fp": fp,
@@ -337,7 +347,7 @@ def _render_markdown_report(results: list[dict[str, Any]], threads: int) -> str:
 
     lines.append("\n## 2. 单帧分阶段耗时拆解（Stage-by-Stage Latency Breakdown）\n")
     lines.append(
-        "| Model | Decode (ms) | Preprocess (ms) | ONNX Infer (ms) | Postprocess (ms) | Triage+Encode (ms) | E2E Total (ms) | Infer Share |"
+        "| Model | Decode (ms) | Preprocess (ms) | Infer (ms) | Postprocess (ms) | Triage+Encode (ms) | E2E Total (ms) | Infer Share |"
     )
     lines.append("|:---|---:|---:|---:|---:|---:|---:|---:|")
     for r in results:
@@ -401,16 +411,25 @@ def main() -> None:
     for tr in tracks:
         if tr == "aoi":
             items = _load_aoi_test_items(clean_root)
-            cands = sorted(onnx_dir.glob("*aoi*.onnx"))
-            cls_factory = OnnxYoloEdgeDetector
+            model_specs: list[tuple[Any, Path]] = [
+                (OnnxYoloEdgeDetector, p) for p in sorted(onnx_dir.glob("*aoi*.onnx"))
+            ]
+            ncnn_dir = args.workspace / "models" / "ncnn"
+            if NcnnYoloEdgeDetector is not None and ncnn_dir.exists():
+                model_specs.extend(
+                    (NcnnYoloEdgeDetector, d)
+                    for d in sorted(ncnn_dir.glob("*aoi*"))
+                    if d.is_dir()
+                )
         else:
             items = _load_xray_test_items(clean_root)
-            cands = sorted(onnx_dir.glob("*xray*.onnx"))
-            cls_factory = OnnxMultiLabelCamDetector
+            model_specs = [
+                (OnnxMultiLabelCamDetector, p) for p in sorted(onnx_dir.glob("*xray*.onnx"))
+            ]
 
-        print(f"\n[Pi Benchmark] Track={tr.upper()} | {len(items)} test images | models={[c.name for c in cands]}")
-        for onnx_file in cands:
-            det = cls_factory(onnx_file, threads=args.threads)
+        print(f"\n[Pi Benchmark] Track={tr.upper()} | {len(items)} test images | models={[p.name for _, p in model_specs]}")
+        for cls_factory, model_file in model_specs:
+            det = cls_factory(model_file, threads=args.threads)
             res, rows = _benchmark_detector(tr, det, items)
             results.append(res)
             all_rows.extend(rows)

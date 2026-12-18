@@ -1,0 +1,23 @@
+description: Ultralytics YOLO11n model trained on /tmp/ind_multimod_ssd/ntust_aoi_v3/data_resolved.yaml
+author: Ultralytics
+date: "2026-12-18T10:52:13.318155+08:00"
+version: "8.4.245"
+license: AGPL-3.0 License (https://ultralytics.com/license)
+docs: https://docs.ultralytics.com
+stride: 32
+task: detect
+head: Detect
+batch: 1
+imgsz:
+- 640
+- 640
+names:
+  0: broken wire
+  1: good wire
+  2: missing wire
+  3: sagged wire
+args:
+  quantize: null
+  embed: null
+channels: 3
+end2end: false

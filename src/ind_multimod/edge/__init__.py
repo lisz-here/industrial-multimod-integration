@@ -16,6 +16,13 @@ except ImportError:
     pass
 
 try:
+    from .ncnn_edge import NcnnYoloEdgeDetector
+
+    __all__.append("NcnnYoloEdgeDetector")
+except ImportError:
+    pass
+
+try:
     from .anomaly import AnomalyCheckOutput, TorchvisionPatchCoreChecker
     from .detector import (
         EdgeDetector,
