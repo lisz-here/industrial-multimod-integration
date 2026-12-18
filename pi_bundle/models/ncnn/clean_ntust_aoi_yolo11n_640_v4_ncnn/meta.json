@@ -1,0 +1,22 @@
+{
+  "classes": [
+    "broken wire",
+    "good wire",
+    "missing wire",
+    "sagged wire"
+  ],
+  "img_size": 640,
+  "class_thresholds": {
+    "broken_wire": 0.3,
+    "missing_wire": 0.16,
+    "sagged_wire": 0.16
+  },
+  "tile_wh": [
+    1280,
+    900
+  ],
+  "tile_stride_xy": [
+    768,
+    465
+  ]
+}

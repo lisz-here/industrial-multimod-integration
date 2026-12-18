@@ -1,0 +1,10 @@
+{
+  "valid_units": 24,
+  "tp": 18,
+  "fp": 6,
+  "fn": 0,
+  "tn": 0,
+  "precision": 0.75,
+  "recall": 1.0,
+  "f1": 0.8571
+}
