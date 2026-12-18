@@ -30,17 +30,25 @@ import numpy as np
 from PIL import Image
 import yaml
 
-from ind_multimod.edge.onnx_edge import (
-    NON_DEFECT_CLASSES,
-    OnnxMultiLabelCamDetector,
-    OnnxYoloEdgeDetector,
-    _canonicalize_defect_name,
-)
+from ind_multimod.edge.onnx_edge import NON_DEFECT_CLASSES, _canonicalize_defect_name
 from ind_multimod.edge.triage import SmartTriageConfig, SmartTriageRouter
 
 try:
-    from ind_multimod.edge.ncnn_edge import NcnnYoloEdgeDetector
+    from ind_multimod.edge.onnx_edge import (
+        OnnxMultiLabelCamDetector,
+        OnnxYoloEdgeDetector,
+    )
 except ImportError:
+    OnnxMultiLabelCamDetector = None  # type: ignore[assignment,misc]
+    OnnxYoloEdgeDetector = None  # type: ignore[assignment,misc]
+
+try:
+    from ind_multimod.edge.ncnn_edge import (
+        NcnnMultiLabelCamDetector,
+        NcnnYoloEdgeDetector,
+    )
+except ImportError:
+    NcnnMultiLabelCamDetector = None  # type: ignore[assignment,misc]
     NcnnYoloEdgeDetector = None  # type: ignore[assignment,misc]
 
 
@@ -328,8 +336,8 @@ def _benchmark_detector(
 
 def _render_markdown_report(results: list[dict[str, Any]], threads: int) -> str:
     lines = [
-        "# 树莓派 / 边缘端 ONNX 多粒度压测报告\n",
-        f"- 运行平台：`{platform.platform()}` (`{platform.machine()}`)，ONNX Threads = `{threads}`\n",
+        "# 树莓派 / 边缘端 NCNN 多粒度压测报告\n",
+        f"- 运行平台：`{platform.platform()}` (`{platform.machine()}`)，Threads = `{threads}`\n",
         "## 1. 模型总览（精度 + 端到端性能 + 带宽节省）\n",
         "| Track | Model | Size (MB) | Precision (95% CI) | Recall (95% CI) | F1 | E2E Mean / P95 (ms) | E2E FPS | Infer-Only FPS | Peak RSS (MB) | BW Saved |",
         "|:---|:---|---:|:---|:---|---:|---:|---:|---:|---:|---:|",
@@ -396,6 +404,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Raspberry Pi Multi-Granularity ONNX Benchmark.")
     parser.add_argument("--workspace", type=Path, default=Path("./pi_bundle"))
     parser.add_argument("--track", choices=["aoi", "xray", "both"], default="both")
+    parser.add_argument(
+        "--backend",
+        choices=["ncnn", "onnx", "all"],
+        default="ncnn",
+        help="Edge inference backend to benchmark (default: ncnn).",
+    )
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument(
         "--tag",
@@ -407,21 +421,21 @@ def main() -> None:
 
     clean_root = _unpack_if_needed(args.workspace / "datasets")
     onnx_dir = args.workspace / "models" / "onnx"
-    if not onnx_dir.exists():
-        raise FileNotFoundError(f"ONNX models folder not found at {onnx_dir}.")
+    ncnn_dir = args.workspace / "models" / "ncnn"
 
     results: list[dict[str, Any]] = []
     all_rows: list[dict[str, Any]] = []
     tracks = ["aoi", "xray"] if args.track == "both" else [args.track]
 
     for tr in tracks:
+        model_specs: list[tuple[Any, Path]] = []
         if tr == "aoi":
             items = _load_aoi_test_items(clean_root)
-            model_specs: list[tuple[Any, Path]] = [
-                (OnnxYoloEdgeDetector, p) for p in sorted(onnx_dir.glob("*aoi*.onnx"))
-            ]
-            ncnn_dir = args.workspace / "models" / "ncnn"
-            if NcnnYoloEdgeDetector is not None and ncnn_dir.exists():
+            if args.backend in ("onnx", "all") and OnnxYoloEdgeDetector is not None and onnx_dir.exists():
+                model_specs.extend(
+                    (OnnxYoloEdgeDetector, p) for p in sorted(onnx_dir.glob("*aoi*.onnx"))
+                )
+            if args.backend in ("ncnn", "all") and NcnnYoloEdgeDetector is not None and ncnn_dir.exists():
                 model_specs.extend(
                     (NcnnYoloEdgeDetector, d)
                     for d in sorted(ncnn_dir.glob("*aoi*"))
@@ -429,9 +443,16 @@ def main() -> None:
                 )
         else:
             items = _load_xray_test_items(clean_root)
-            model_specs = [
-                (OnnxMultiLabelCamDetector, p) for p in sorted(onnx_dir.glob("*xray*.onnx"))
-            ]
+            if args.backend in ("onnx", "all") and OnnxMultiLabelCamDetector is not None and onnx_dir.exists():
+                model_specs.extend(
+                    (OnnxMultiLabelCamDetector, p) for p in sorted(onnx_dir.glob("*xray*.onnx"))
+                )
+            if args.backend in ("ncnn", "all") and NcnnMultiLabelCamDetector is not None and ncnn_dir.exists():
+                model_specs.extend(
+                    (NcnnMultiLabelCamDetector, d)
+                    for d in sorted(ncnn_dir.glob("*xray*"))
+                    if d.is_dir()
+                )
 
         print(f"\n[Pi Benchmark] Track={tr.upper()} | {len(items)} test images | models={[p.name for _, p in model_specs]}")
         for cls_factory, model_file in model_specs:

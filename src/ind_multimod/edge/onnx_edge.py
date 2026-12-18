@@ -10,7 +10,10 @@ import json
 from pathlib import Path
 
 import numpy as np
-import onnxruntime as ort
+try:
+    import onnxruntime as ort
+except ImportError:
+    ort = None  # type: ignore[assignment]
 from PIL import Image
 
 from ..schemas import DetectionBox, compute_tile_boxes, infer_pad_quadrant
@@ -65,6 +68,8 @@ def _per_class_nms_np(
 
 def _select_ort_providers() -> list[str]:
     """Prefer XNNPACK (ARM NEON / SIMD acceleration) when compiled into onnxruntime."""
+    if ort is None:
+        raise ImportError("onnxruntime is required for Onnx* detectors")
     avail = ort.get_available_providers()
     providers: list[str] = []
     if "XNNPACKExecutionProvider" in avail:
@@ -371,11 +376,11 @@ class OnnxMultiLabelCamDetector:
                 )
             )
         results.sort(key=lambda d: d.threshold_ratio, reverse=True)
-        post_ms += (time.perf_counter() - t_nms0) * 1000.0
+        t3 = time.perf_counter()
         return results, {
-            "preprocess_ms": pre_ms,
-            "infer_ms": inf_ms,
-            "postprocess_ms": post_ms,
+            "preprocess_ms": (t1 - t0) * 1000.0,
+            "infer_ms": (t2 - t1) * 1000.0,
+            "postprocess_ms": (t3 - t2) * 1000.0,
         }
 
     def detect(

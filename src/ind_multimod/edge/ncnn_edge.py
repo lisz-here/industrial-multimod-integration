@@ -19,23 +19,27 @@ from .onnx_edge import (
 )
 
 
-def _read_ncnn_io_names(param_path: Path) -> tuple[str, str]:
-    """Read input and output blob names from an NCNN .param file."""
+def _read_ncnn_io_names(param_path: Path) -> tuple[str, list[str]]:
+    """Read input and terminal output blob names from an NCNN .param file."""
     input_name = "in0"
-    output_name = "out0"
+    all_tops: list[str] = []
+    consumed_bottoms: set[str] = set()
     lines = [ln.strip() for ln in param_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     for ln in lines:
         parts = ln.split()
-        if parts[0] == "Input" and len(parts) >= 5:
-            input_name = parts[4]
-            break
-    if lines:
-        last_parts = lines[-1].split()
-        if len(last_parts) >= 5 and last_parts[2].isdigit() and last_parts[3].isdigit():
-            n_in = int(last_parts[2])
-            if len(last_parts) > 4 + n_in:
-                output_name = last_parts[4 + n_in]
-    return input_name, output_name
+        if len(parts) < 5 or not parts[2].isdigit() or not parts[3].isdigit():
+            continue
+        op = parts[0]
+        n_in = int(parts[2])
+        n_out = int(parts[3])
+        bottoms = parts[4 : 4 + n_in]
+        tops = parts[4 + n_in : 4 + n_in + n_out]
+        if op == "Input" and tops:
+            input_name = tops[0]
+        consumed_bottoms.update(bottoms)
+        all_tops.extend(tops)
+    outputs = [t for t in all_tops if t not in consumed_bottoms]
+    return input_name, (outputs or ["out0"])
 
 
 class NcnnYoloEdgeDetector:
@@ -73,7 +77,8 @@ class NcnnYoloEdgeDetector:
         self.nms_iou = float(nms_iou)
         self.size_bytes = param_path.stat().st_size + bin_path.stat().st_size
 
-        self.input_name, self.output_name = _read_ncnn_io_names(param_path)
+        self.input_name, out_names = _read_ncnn_io_names(param_path)
+        self.output_name = out_names[0]
         self.net = ncnn.Net()
         self.net.opt.num_threads = int(threads)
         self.net.opt.use_vulkan_compute = False
@@ -251,3 +256,136 @@ class NcnnYoloEdgeDetector:
             candidate_floor_factor=candidate_floor_factor,
         )
         return detections
+
+
+class NcnnMultiLabelCamDetector:
+    """Zero-PyTorch NCNN ResNet18 Multi-Label + Spatial CAM detector for Raspberry Pi CPU."""
+
+    def __init__(self, ncnn_dir: str | Path, threads: int = 4) -> None:
+        self.model_dir = Path(ncnn_dir)
+        self.model_path = self.model_dir
+        param_path = self.model_dir / "model.ncnn.param"
+        bin_path = self.model_dir / "model.ncnn.bin"
+        meta_path = self.model_dir / "meta.json"
+        if not param_path.exists() or not bin_path.exists() or not meta_path.exists():
+            raise FileNotFoundError(
+                f"NCNN model files (model.ncnn.param / model.ncnn.bin / meta.json) not found in {self.model_dir}"
+            )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.name = self.model_dir.name
+        self.classes: tuple[str, ...] = tuple(meta["classes"])
+        self.img_size: int = int(meta["img_size"])
+        self.class_thresholds: dict[str, float] = {
+            str(k): float(v) for k, v in (meta.get("class_thresholds") or {}).items()
+        }
+        self.head_weights = np.asarray(meta["head_weights"], dtype=np.float32)  # (C, 512)
+        self.size_bytes = param_path.stat().st_size + bin_path.stat().st_size
+
+        self.input_name, self.output_names = _read_ncnn_io_names(param_path)
+        if len(self.output_names) < 2:
+            raise RuntimeError(
+                f"Expected 2 outputs (logits, fmap) in {param_path}, found {self.output_names}"
+            )
+        self.net = ncnn.Net()
+        self.net.opt.num_threads = int(threads)
+        self.net.opt.use_vulkan_compute = False
+        self.net.load_param(str(param_path))
+        self.net.load_model(str(bin_path))
+
+    def detect_timed(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.50,
+        candidate_floor_factor: float = 0.55,
+    ) -> tuple[list[DetectionBox], dict[str, float]]:
+        """Run NCNN detection and return `(detections, {'preprocess_ms', 'infer_ms', 'postprocess_ms'})`."""
+        t0 = time.perf_counter()
+        rgb = _to_rgb8(img)
+        orig_w, orig_h = rgb.size
+        resized = rgb.resize((self.img_size, self.img_size), Image.BILINEAR)
+        arr_u8 = np.ascontiguousarray(np.asarray(resized, dtype=np.uint8))
+        mat_in = ncnn.Mat.from_pixels(
+            arr_u8, ncnn.Mat.PixelType.PIXEL_RGB, self.img_size, self.img_size
+        )
+        mat_in.substract_mean_normalize(
+            [0.485 * 255.0, 0.456 * 255.0, 0.406 * 255.0],
+            [1.0 / (0.229 * 255.0), 1.0 / (0.224 * 255.0), 1.0 / (0.225 * 255.0)],
+        )
+        t1 = time.perf_counter()
+
+        ex = self.net.create_extractor()
+        ex.input(self.input_name, mat_in)
+        ret0, mat_a = ex.extract(self.output_names[0])
+        ret1, mat_b = ex.extract(self.output_names[1])
+        if ret0 != 0 or ret1 != 0:
+            raise RuntimeError(
+                f"NCNN extractor failed ({ret0}, {ret1}) on outputs {self.output_names}"
+            )
+        arr_a = np.squeeze(np.array(mat_a, copy=False))
+        arr_b = np.squeeze(np.array(mat_b, copy=False))
+        if arr_a.ndim == 1 and arr_b.ndim == 3:
+            logits_arr, fmap_arr = arr_a, arr_b
+        elif arr_b.ndim == 1 and arr_a.ndim == 3:
+            logits_arr, fmap_arr = arr_b, arr_a
+        else:
+            raise RuntimeError(
+                f"Unexpected NCNN output shapes for X-Ray CAM: {arr_a.shape} and {arr_b.shape}"
+            )
+        t2 = time.perf_counter()
+
+        probs = 1.0 / (1.0 + np.exp(-logits_arr.astype(np.float64)))
+        _, hf, wf = fmap_arr.shape
+
+        results: list[DetectionBox] = []
+        for cls_i, cls_name in enumerate(self.classes):
+            sc = float(probs[cls_i])
+            thr = float(self.class_thresholds.get(cls_name, default_threshold))
+            if sc < thr * candidate_floor_factor:
+                continue
+
+            cam = np.maximum(np.tensordot(self.head_weights[cls_i], fmap_arr, axes=(0, 0)), 0.0)
+            cmax = float(cam.max())
+            cam_norm = cam / cmax if cmax > 1e-6 else np.zeros_like(cam)
+            ys, xs = np.where(cam_norm >= 0.75)
+            if len(xs) == 0:
+                py, px = divmod(int(cam_norm.argmax()), wf)
+                xs, ys = np.array([px]), np.array([py])
+
+            x0 = max(0.0, (float(xs.min()) - 0.15) / wf * orig_w)
+            y0 = max(0.0, (float(ys.min()) - 0.15) / hf * orig_h)
+            x1 = min(float(orig_w), (float(xs.max()) + 1.15) / wf * orig_w)
+            y1 = min(float(orig_h), (float(ys.max()) + 1.15) / hf * orig_h)
+            pky, pkx = divmod(int(cam_norm.argmax()), wf)
+            norm_cx = (pkx + 0.5) / max(float(wf), 1.0)
+            norm_cy = (pky + 0.5) / max(float(hf), 1.0)
+            results.append(
+                DetectionBox(
+                    cls=cls_name,
+                    score=round(sc, 4),
+                    threshold=round(thr, 4),
+                    box=(round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)),
+                    area_px=round(max(0.0, (x1 - x0) * (y1 - y0)), 1),
+                    quadrant=infer_pad_quadrant(norm_cx, norm_cy),
+                    threshold_ratio=round(sc / max(thr, 1e-6), 4),
+                )
+            )
+        results.sort(key=lambda d: d.threshold_ratio, reverse=True)
+        t3 = time.perf_counter()
+        return results, {
+            "preprocess_ms": (t1 - t0) * 1000.0,
+            "infer_ms": (t2 - t1) * 1000.0,
+            "postprocess_ms": (t3 - t2) * 1000.0,
+        }
+
+    def detect(
+        self,
+        img: Image.Image,
+        default_threshold: float = 0.50,
+        candidate_floor_factor: float = 0.55,
+    ) -> list[DetectionBox]:
+        dets, _ = self.detect_timed(
+            img,
+            default_threshold=default_threshold,
+            candidate_floor_factor=candidate_floor_factor,
+        )
+        return dets

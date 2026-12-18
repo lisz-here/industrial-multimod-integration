@@ -16,9 +16,9 @@ except ImportError:
     pass
 
 try:
-    from .ncnn_edge import NcnnYoloEdgeDetector
+    from .ncnn_edge import NcnnMultiLabelCamDetector, NcnnYoloEdgeDetector
 
-    __all__.append("NcnnYoloEdgeDetector")
+    __all__.extend(["NcnnMultiLabelCamDetector", "NcnnYoloEdgeDetector"])
 except ImportError:
     pass
 
