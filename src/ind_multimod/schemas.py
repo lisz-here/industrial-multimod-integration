@@ -153,3 +153,28 @@ class InspectionEvent:
         if d["final_defect_class"] is None:
             d["final_defect_class"] = self.top_defect_class
         return d
+
+
+def compute_tile_boxes(
+    orig_w: int,
+    orig_h: int,
+    tile_w: int = 1280,
+    tile_h: int = 900,
+    stride_x: int = 768,
+    stride_y: int = 465,
+) -> list[tuple[int, int, int, int]]:
+    """Compute `(x0, y0, x1, y1)` rectangular tile boxes covering `(orig_w, orig_h)`."""
+
+    def _axis(length: int, span: int, stride: int) -> list[int]:
+        if length <= span:
+            return [0]
+        xs = list(range(0, max(1, length - span + 1), max(1, stride)))
+        if xs[-1] + span < length:
+            xs.append(length - span)
+        return xs
+
+    return [
+        (x, y, min(orig_w, x + tile_w), min(orig_h, y + tile_h))
+        for y in _axis(orig_h, tile_h, stride_y)
+        for x in _axis(orig_w, tile_w, stride_x)
+    ]

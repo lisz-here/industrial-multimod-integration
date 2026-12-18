@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from torchvision import models
 from torchvision.ops import nms as torch_nms
 
-from ..schemas import DetectionBox, infer_pad_quadrant
+from ..schemas import DetectionBox, compute_tile_boxes, infer_pad_quadrant
 
 NON_DEFECT_CLASSES: frozenset[str] = frozenset(
     {"good", "good wire", "good_wire", "normal", "ok", "pass"}
@@ -224,6 +224,8 @@ class PyTorchYoloDetector(EdgeDetector):
         enable_tiling: bool = True,
         tile_size: int = 640,
         tile_stride: int = 480,
+        tile_wh: tuple[int, int] | None = None,
+        tile_stride_xy: tuple[int, int] | None = None,
         nms_iou: float = 0.50,
         device: str | None = None,
     ) -> None:
@@ -239,6 +241,8 @@ class PyTorchYoloDetector(EdgeDetector):
         self.enable_tiling = enable_tiling
         self.tile_size = tile_size
         self.tile_stride = tile_stride
+        self.tile_wh = tile_wh
+        self.tile_stride_xy = tile_stride_xy
         self.nms_iou = nms_iou
 
     def _predict_single(
@@ -273,20 +277,32 @@ class PyTorchYoloDetector(EdgeDetector):
         min_thr = min([default_threshold, *self.class_thresholds.values()])
         conf_floor = float(min_thr * candidate_floor_factor)
 
-        if not self.enable_tiling or max(orig_w, orig_h) <= int(self.tile_size * 1.25):
+        use_rect_tiles = (
+            self.enable_tiling
+            and self.tile_wh is not None
+            and (orig_w > self.tile_wh[0] or orig_h > self.tile_wh[1])
+        )
+        use_square_tiles = (
+            self.enable_tiling
+            and self.tile_wh is None
+            and max(orig_w, orig_h) > int(self.tile_size * 1.25)
+        )
+        if not use_rect_tiles and not use_square_tiles:
             boxes_np, scores_np, clss_np = self._predict_single(rgb, conf_floor)
         else:
-            offs = tile_offsets(orig_w, orig_h, self.tile_size, self.tile_stride)
+            if use_rect_tiles and self.tile_wh is not None:
+                tw, th = self.tile_wh
+                sx, sy = self.tile_stride_xy or (max(1, tw * 3 // 5), max(1, th // 2))
+                tile_boxes = compute_tile_boxes(orig_w, orig_h, tw, th, sx, sy)
+            else:
+                offs = tile_offsets(orig_w, orig_h, self.tile_size, self.tile_stride)
+                tile_boxes = [
+                    (ox, oy, min(orig_w, ox + self.tile_size), min(orig_h, oy + self.tile_size))
+                    for ox, oy in offs
+                ]
             all_b, all_s, all_c = [], [], []
-            for ox, oy in offs:
-                crop = rgb.crop(
-                    (
-                        ox,
-                        oy,
-                        min(orig_w, ox + self.tile_size),
-                        min(orig_h, oy + self.tile_size),
-                    )
-                )
+            for ox, oy, x1, y1 in tile_boxes:
+                crop = rgb.crop((ox, oy, x1, y1))
                 b, s, c = self._predict_single(crop, conf_floor)
                 if len(b) > 0:
                     b[:, [0, 2]] += ox

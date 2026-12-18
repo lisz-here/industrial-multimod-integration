@@ -58,7 +58,7 @@ from ind_multimod.edge.detector import (
     resolve_yolo_weight_path,
     select_torch_device,
 )
-from ind_multimod.schemas import InspectionEvent, VLMReviewResult
+from ind_multimod.schemas import InspectionEvent, VLMReviewResult, compute_tile_boxes
 from ind_multimod.vlm import WireBondVLMReviewer, create_vlm_provider_from_env
 
 
@@ -205,6 +205,81 @@ def _merge_whu_mems_broken_wires(ntust_dir: Path, whu_dir: Path) -> int:
     return added
 
 
+def _build_tiled_aoi_train_crops(
+    ntust_dir: Path,
+    tile_w: int = 1280,
+    tile_h: int = 900,
+    stride_x: int = 768,
+    stride_y: int = 465,
+) -> int:
+    """Add 2x2 overlapping high-res tiles of train images (with transformed YOLO labels) once."""
+    marker = ntust_dir / ".tiled_v4_ok"
+    if marker.exists():
+        return 0
+
+    train_imgs = ntust_dir / "train" / "images"
+    train_lbls = ntust_dir / "train" / "labels"
+    if not train_imgs.exists():
+        return 0
+
+    added = 0
+    orig_imgs = [
+        p for p in sorted(train_imgs.glob("*")) if not p.name.startswith((".", "tile_"))
+    ]
+    for img_p in orig_imgs:
+        lbl_p = train_lbls / f"{img_p.stem}.txt"
+        if not lbl_p.exists():
+            continue
+        with Image.open(img_p) as im:
+            rgb = im.convert("RGB")
+            ow, oh = rgb.size
+            if ow <= tile_w and oh <= tile_h:
+                continue
+            boxes: list[tuple[int, float, float, float, float]] = []
+            for ln in lbl_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = ln.strip().split()
+                if len(parts) >= 5 and parts[0].isdigit():
+                    cid = int(parts[0])
+                    cx, cy, bw, bh = (float(v) for v in parts[1:5])
+                    bx0 = (cx - bw / 2.0) * ow
+                    by0 = (cy - bh / 2.0) * oh
+                    bx1 = (cx + bw / 2.0) * ow
+                    by1 = (cy + bh / 2.0) * oh
+                    boxes.append((cid, bx0, by0, bx1, by1))
+
+            for tidx, (tx0, ty0, tx1, ty1) in enumerate(
+                compute_tile_boxes(ow, oh, tile_w, tile_h, stride_x, stride_y)
+            ):
+                tw, th = tx1 - tx0, ty1 - ty0
+                tile_lines: list[str] = []
+                for cid, bx0, by0, bx1, by1 in boxes:
+                    area = max(1e-6, (bx1 - bx0) * (by1 - by0))
+                    ix0, iy0 = max(bx0, tx0), max(by0, ty0)
+                    ix1, iy1 = min(bx1, tx1), min(by1, ty1)
+                    if ix1 <= ix0 or iy1 <= iy0:
+                        continue
+                    inter = (ix1 - ix0) * (iy1 - iy0)
+                    if inter / area < 0.55 or (ix1 - ix0) < 6.0 or (iy1 - iy0) < 6.0:
+                        continue
+                    ncx = ((ix0 + ix1) * 0.5 - tx0) / tw
+                    ncy = ((iy0 + iy1) * 0.5 - ty0) / th
+                    nbw = (ix1 - ix0) / tw
+                    nbh = (iy1 - iy0) / th
+                    tile_lines.append(f"{cid} {ncx:.6f} {ncy:.6f} {nbw:.6f} {nbh:.6f}")
+
+                stem = f"tile_{tidx}_{img_p.stem}"
+                rgb.crop((tx0, ty0, tx1, ty1)).save(train_imgs / f"{stem}.jpg", quality=95)
+                (train_lbls / f"{stem}.txt").write_text(
+                    "\n".join(tile_lines) + ("\n" if tile_lines else ""), encoding="utf-8"
+                )
+                added += 1
+
+    marker.write_text(f"tiles_added={added}\n", encoding="utf-8")
+    if added:
+        print(f"[CleanAOI] Added +{added} high-res {tile_w}x{tile_h} overlapping training tiles.")
+    return added
+
+
 def prepare_clean_aoi_splits(
     clean_root: Path,
 ) -> tuple[Path, list[Path], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -213,19 +288,20 @@ def prepare_clean_aoi_splits(
     src_whu_dir = clean_root / "whu_mems_aoi"
     # Stage dataset onto fast local SSD (/tmp) when running on Colab Drive FUSE mount
     if str(src_ntust_dir).startswith("/content/drive"):
-        ssd_ntust = Path("/tmp/ind_multimod_ssd/ntust_aoi_v3")
+        ssd_ntust = Path("/tmp/ind_multimod_ssd/ntust_aoi_v4")
         if not (ssd_ntust / "data.yaml").exists():
             print("[CleanAOI] Staging NTUST + WHU MEMS images from Drive FUSE to local SSD (/tmp)...")
             ssd_ntust.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(src_ntust_dir, ssd_ntust, dirs_exist_ok=True)
         ntust_dir = ssd_ntust
     else:
-        ntust_dir = src_ntust_dir.parent / "ntust_aoi_v3"
+        ntust_dir = src_ntust_dir.parent / "ntust_aoi_v4"
         if not (ntust_dir / "data.yaml").exists():
             shutil.copytree(src_ntust_dir, ntust_dir, dirs_exist_ok=True)
 
     _grouped_resplit_ntust_aoi(ntust_dir)
     _merge_whu_mems_broken_wires(ntust_dir, src_whu_dir)
+    _build_tiled_aoi_train_crops(ntust_dir)
     raw_yaml = yaml.safe_load((ntust_dir / "data.yaml").read_text(encoding="utf-8"))
     names: list[str] = list(raw_yaml["names"])
 
@@ -308,7 +384,7 @@ def _calibrate_aoi_thresholds_on_valid(
     detector: PyTorchYoloDetector,
     valid_manifest: list[dict[str, Any]],
 ) -> dict[str, float]:
-    """Calibrate AOI YOLO confidence thresholds on `valid` split maximizing F2 (recall-focused)."""
+    """Per-class coordinate-ascent threshold calibration on `valid` maximizing F1.5."""
     defect_classes = ("broken_wire", "missing_wire", "sagged_wire")
     per_img_max: list[tuple[str, dict[str, float]]] = []
     for item in valid_manifest:
@@ -320,26 +396,40 @@ def _calibrate_aoi_thresholds_on_valid(
                 cls_max[d.cls] = max(cls_max[d.cls], float(d.score))
         per_img_max.append((item["ground_truth_verdict"], cls_max))
 
-    best_thr = 0.25
-    best_f2 = -1.0
-    for t in np.linspace(0.14, 0.50, 19):
+    def _score_f15(thrs: dict[str, float]) -> tuple[float, int]:
         tp = fp = fn = 0
         for gt_v, cls_max in per_img_max:
-            pred_ng = any(v >= t for v in cls_max.values())
+            pred_ng = any(cls_max[c] >= thrs[c] for c in defect_classes)
             if gt_v == "NG" and pred_ng:
                 tp += 1
             elif gt_v == "OK" and pred_ng:
                 fp += 1
             elif gt_v == "NG" and not pred_ng:
                 fn += 1
-        # F2 score weights recall 4x higher than precision to eliminate missed defects
-        f2 = 5.0 * tp / max(5.0 * tp + 4.0 * fn + fp, 1e-8)
-        if f2 > best_f2:
-            best_f2 = f2
-            best_thr = float(t)
+        beta2 = 2.25  # F1.5: prioritizes recall while penalizing high good-unit FP
+        f15 = (1.0 + beta2) * tp / max((1.0 + beta2) * tp + beta2 * fn + fp, 1e-8)
+        return f15, -fp
 
-    calibrated = {c: round(best_thr, 3) for c in defect_classes}
-    print(f"[CleanAOI] Valid-set F2-calibrated thresholds (F2={best_f2:.2%}): {calibrated}")
+    best_thrs = {c: 0.25 for c in defect_classes}
+    best_obj = _score_f15(best_thrs)
+    grid = np.linspace(0.16, 0.64, 25)
+    for t in grid:
+        cand = {c: float(t) for c in defect_classes}
+        obj = _score_f15(cand)
+        if obj > best_obj:
+            best_obj, best_thrs = obj, cand
+
+    for _ in range(2):
+        for c in defect_classes:
+            for t in grid:
+                cand = dict(best_thrs)
+                cand[c] = float(t)
+                obj = _score_f15(cand)
+                if obj > best_obj:
+                    best_obj, best_thrs = obj, cand
+
+    calibrated = {c: round(best_thrs[c], 3) for c in defect_classes}
+    print(f"[CleanAOI] Valid-set per-class F1.5-calibrated thresholds (score={best_obj[0]:.2%}, neg_FP={best_obj[1]}): {calibrated}")
     return calibrated
 
 
@@ -401,12 +491,12 @@ def ensure_trained_aoi_yolo(
     data_yaml: Path,
     valid_manifest: list[dict[str, Any]],
     models_dir: Path,
-    epochs: int = 50,
+    epochs: int = 60,
     imgsz: int = 640,
     retrain: bool = False,
 ) -> PyTorchYoloDetector:
-    target_pt = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v3.pt"
-    thr_json = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v3.thresholds.json"
+    target_pt = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v4.pt"
+    thr_json = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v4.thresholds.json"
     pretrained_dir = models_dir / "pretrained"
     if not target_pt.exists() or retrain:
         from ultralytics import YOLO
@@ -414,7 +504,7 @@ def ensure_trained_aoi_yolo(
         base_pt = resolve_yolo_weight_path("yolo11n.pt", pretrained_dir)
         device = str(select_torch_device())
         print(
-            f"[CleanAOI] Fine-tuning recall-boosted YOLO11n ({imgsz}px, {epochs} epochs, mosaic+mixup+rot/flip) on NTUST+WHU..."
+            f"[CleanAOI] Fine-tuning v4 tiled YOLO11n ({imgsz}px, {epochs} epochs, 2x2 high-res tiles + cos_lr) on NTUST+WHU..."
         )
         model = YOLO(str(base_pt))
         res = model.train(
@@ -422,6 +512,8 @@ def ensure_trained_aoi_yolo(
             epochs=epochs,
             imgsz=imgsz,
             batch=16,
+            cos_lr=True,
+            close_mosaic=10,
             degrees=15.0,
             flipud=0.5,
             fliplr=0.5,
@@ -430,7 +522,7 @@ def ensure_trained_aoi_yolo(
             scale=0.5,
             device=device,
             project=str(models_dir.parent / "runs"),
-            name=f"ntust_aoi_yolo11n_{imgsz}_v3",
+            name=f"ntust_aoi_yolo11n_{imgsz}_v4",
             exist_ok=True,
             verbose=False,
         )
@@ -443,8 +535,10 @@ def ensure_trained_aoi_yolo(
     det = PyTorchYoloDetector(
         weights_pt=target_pt,
         pretrained_dir=pretrained_dir,
-        class_thresholds={"broken_wire": 0.25, "missing_wire": 0.25, "sagged_wire": 0.25},
-        enable_tiling=False,
+        class_thresholds={"broken_wire": 0.25, "missing_wire": 0.25, "sagged_wire": 0.30},
+        enable_tiling=True,
+        tile_wh=(1280, 900),
+        tile_stride_xy=(768, 465),
     )
     if thr_json.exists() and not retrain:
         det.class_thresholds = json.loads(thr_json.read_text(encoding="utf-8"))
