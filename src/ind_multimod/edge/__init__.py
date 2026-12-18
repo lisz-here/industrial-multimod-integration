@@ -1,15 +1,19 @@
 """Edge inference and smart triage components (supports zero-PyTorch ONNX mode on Raspberry Pi)."""
 
-from .onnx_edge import OnnxMultiLabelCamDetector, OnnxYoloEdgeDetector
 from .triage import SmartTriageConfig, SmartTriageRouter, TriageOutcome
 
 __all__ = [
-    "OnnxMultiLabelCamDetector",
-    "OnnxYoloEdgeDetector",
     "SmartTriageConfig",
     "SmartTriageRouter",
     "TriageOutcome",
 ]
+
+try:
+    from .onnx_edge import OnnxMultiLabelCamDetector, OnnxYoloEdgeDetector
+
+    __all__.extend(["OnnxMultiLabelCamDetector", "OnnxYoloEdgeDetector"])
+except ImportError:
+    pass
 
 try:
     from .anomaly import AnomalyCheckOutput, TorchvisionPatchCoreChecker

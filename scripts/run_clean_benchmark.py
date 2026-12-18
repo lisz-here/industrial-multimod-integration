@@ -73,6 +73,98 @@ def default_workspace() -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _grouped_resplit_ntust_aoi(ntust_dir: Path, seed: int = 2026) -> None:
+    """Re-split all 181 unique NTUST base chips into 121 train / 24 valid / 36 test stems.
+
+    Groups augmented `.rf.<hash>` variants by their original chip prefix so zero variants
+    of a chip ever leak across train/valid/test, tripling `test/` from 12 to 36 unique chips.
+    """
+    marker = ntust_dir / ".grouped_resplit_v3_ok"
+    if marker.exists():
+        return
+
+    from collections import defaultdict
+
+    raw_yaml = yaml.safe_load((ntust_dir / "data.yaml").read_text(encoding="utf-8"))
+    names: list[str] = list(raw_yaml["names"])
+
+    groups: dict[str, list[tuple[Path, Path, str]]] = defaultdict(list)
+    for sp in ("train", "valid", "test"):
+        img_dir = ntust_dir / sp / "images"
+        lbl_dir = ntust_dir / sp / "labels"
+        if not img_dir.exists():
+            continue
+        for img_p in sorted(img_dir.glob("*")):
+            if img_p.name.startswith("."):
+                continue
+            lbl_p = lbl_dir / f"{img_p.stem}.txt"
+            cls_tag = "good"
+            if lbl_p.exists():
+                for line in lbl_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.strip().split()
+                    if parts and parts[0].isdigit():
+                        cname = names[int(parts[0])]
+                        if cname.strip().lower() not in NON_DEFECT_CLASSES:
+                            cls_tag = canonicalize_defect_name(cname)
+                            break
+            base_stem = img_p.name.split("_jpg.rf.")[0]
+            groups[base_stem].append((img_p, lbl_p, cls_tag))
+
+    # Stratified allocation by primary defect class
+    by_cls: dict[str, list[str]] = defaultdict(list)
+    for stem, items in sorted(groups.items()):
+        by_cls[items[0][2]].append(stem)
+
+    rng = np.random.default_rng(seed)
+    train_stems: set[str] = set()
+    valid_stems: set[str] = set()
+    test_stems: set[str] = set()
+
+    for cls_tag, stems in sorted(by_cls.items()):
+        arr = list(stems)
+        rng.shuffle(arr)
+        n = len(arr)
+        n_test = max(1, int(round(n * 0.20)))
+        n_valid = max(1, int(round(n * 0.13)))
+        if n_test + n_valid >= n:
+            n_test = max(1, n // 5)
+            n_valid = max(1, n // 6)
+        test_stems.update(arr[:n_test])
+        valid_stems.update(arr[n_test : n_test + n_valid])
+        train_stems.update(arr[n_test + n_valid :])
+
+    staging = ntust_dir / "_resplit_tmp"
+    for sp in ("train", "valid", "test"):
+        (staging / sp / "images").mkdir(parents=True, exist_ok=True)
+        (staging / sp / "labels").mkdir(parents=True, exist_ok=True)
+
+    for stem, items in groups.items():
+        if stem in test_stems:
+            sp, keep_items = "test", items[:1]
+        elif stem in valid_stems:
+            sp, keep_items = "valid", items[:1]
+        else:
+            sp, keep_items = "train", items
+        for img_p, lbl_p, _ in keep_items:
+            shutil.copy2(img_p, staging / sp / "images" / img_p.name)
+            if lbl_p.exists():
+                shutil.copy2(lbl_p, staging / sp / "labels" / lbl_p.name)
+
+    for sp in ("train", "valid", "test"):
+        shutil.rmtree(ntust_dir / sp, ignore_errors=True)
+        shutil.move(str(staging / sp), str(ntust_dir / sp))
+    shutil.rmtree(staging, ignore_errors=True)
+
+    marker.write_text(
+        f"train_stems={len(train_stems)} valid_stems={len(valid_stems)} test_stems={len(test_stems)}\n",
+        encoding="utf-8",
+    )
+    print(
+        f"[CleanAOI] Grouped leak-free re-split: {len(train_stems)} train stems | "
+        f"{len(valid_stems)} valid stems | {len(test_stems)} test stems"
+    )
+
+
 def _merge_whu_mems_broken_wires(ntust_dir: Path, whu_dir: Path) -> int:
     """Copy real broken-wire images from WHU MEMS (`whu_mems_aoi`) into NTUST `train/` once.
 
@@ -132,6 +224,7 @@ def prepare_clean_aoi_splits(
         if not (ntust_dir / "data.yaml").exists():
             shutil.copytree(src_ntust_dir, ntust_dir, dirs_exist_ok=True)
 
+    _grouped_resplit_ntust_aoi(ntust_dir)
     _merge_whu_mems_broken_wires(ntust_dir, src_whu_dir)
     raw_yaml = yaml.safe_load((ntust_dir / "data.yaml").read_text(encoding="utf-8"))
     names: list[str] = list(raw_yaml["names"])
