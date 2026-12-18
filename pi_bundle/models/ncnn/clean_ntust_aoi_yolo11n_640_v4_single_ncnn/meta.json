@@ -7,8 +7,8 @@
   ],
   "img_size": 640,
   "class_thresholds": {
-    "broken_wire": 0.2,
-    "missing_wire": 0.2,
-    "sagged_wire": 0.2
+    "broken_wire": 0.25,
+    "missing_wire": 0.25,
+    "sagged_wire": 0.25
   }
 }
