@@ -79,7 +79,18 @@ class WireBondAnalyticsEngine:
         self._register_views()
 
     @staticmethod
-    def _binary_metrics(y_true: pd.Series, y_pred: pd.Series) -> dict[str, Any]:
+    def _wilson_ci(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+        """Compute 95% Wilson score confidence interval for binomial proportion k / n."""
+        if n <= 0:
+            return (0.0, 0.0)
+        p = k / n
+        denom = 1.0 + (z * z) / n
+        center = (p + (z * z) / (2.0 * n)) / denom
+        half = (z * np.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
+        return (round(max(0.0, float(center - half)), 4), round(min(1.0, float(center + half)), 4))
+
+    @classmethod
+    def _binary_metrics(cls, y_true: pd.Series, y_pred: pd.Series) -> dict[str, Any]:
         tp = int(((y_true == "NG") & (y_pred == "NG")).sum())
         fp = int(((y_true == "OK") & (y_pred == "NG")).sum())
         fn = int(((y_true == "NG") & (y_pred == "OK")).sum())
@@ -87,13 +98,17 @@ class WireBondAnalyticsEngine:
         precision = tp / max(tp + fp, 1)
         recall = tp / max(tp + fn, 1)
         f1 = 2 * precision * recall / max(precision + recall, 1e-9)
+        p_ci = cls._wilson_ci(tp, tp + fp)
+        r_ci = cls._wilson_ci(tp, tp + fn)
         return {
             "tp": tp,
             "fp": fp,
             "fn": fn,
             "tn": tn,
             "precision": round(precision, 4),
+            "precision_ci95": list(p_ci),
             "recall": round(recall, 4),
+            "recall_ci95": list(r_ci),
             "f1": round(f1, 4),
         }
 
@@ -335,12 +350,20 @@ class WireBondAnalyticsEngine:
         if gain:
             e_m = gain["edge_only"]
             c_m = gain["cloud_edge_collaborative"]
+            e_pci = e_m.get("precision_ci95", [0, 0])
+            e_rci = e_m.get("recall_ci95", [0, 0])
+            c_pci = c_m.get("precision_ci95", [0, 0])
+            c_rci = c_m.get("recall_ci95", [0, 0])
             gain_section = (
-                "## 2. 云边多模态协同复判收益对比\n\n"
-                f"- **纯边缘基线 (Edge PyTorch Only)**：Precision `{e_m['precision']:.2%}` | "
-                f"Recall `{e_m['recall']:.2%}` | F1 `{e_m['f1']:.2%}`\n"
-                f"- **云边协同 (Edge + PatchCore + Cloud VLM)**：Precision `{c_m['precision']:.2%}` | "
-                f"Recall `{c_m['recall']:.2%}` | F1 `{c_m['f1']:.2%}` (**F1 变化 `{gain['f1_delta']:+.2%}`**)\n"
+                f"## 2. 云边多模态协同复判收益对比 (n={gain['evaluated_units']})\n\n"
+                f"- **纯边缘基线 (Edge PyTorch Only)**：Precision `{e_m['precision']:.2%}` "
+                f"(95% CI: `[{e_pci[0]:.1%}, {e_pci[1]:.1%}]`) | "
+                f"Recall `{e_m['recall']:.2%}` (95% CI: `[{e_rci[0]:.1%}, {e_rci[1]:.1%}]`) | "
+                f"F1 `{e_m['f1']:.2%}`\n"
+                f"- **云边协同 (Edge + PatchCore + Cloud VLM)**：Precision `{c_m['precision']:.2%}` "
+                f"(95% CI: `[{c_pci[0]:.1%}, {c_pci[1]:.1%}]`) | "
+                f"Recall `{c_m['recall']:.2%}` (95% CI: `[{c_rci[0]:.1%}, {c_rci[1]:.1%}]`) | "
+                f"F1 `{c_m['f1']:.2%}` (**F1 变化 `{gain['f1_delta']:+.2%}`**)\n"
                 f"- **成功拦截伪缺陷过杀**：`{gain['false_alarms_intercepted']}` 颗 ｜ "
                 f"**成功挽回模糊/未知真缺陷**：`{gain['rescued_missed_defects']}` 颗\n\n"
             )

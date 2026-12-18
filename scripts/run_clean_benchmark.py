@@ -73,23 +73,69 @@ def default_workspace() -> Path:
 # ---------------------------------------------------------------------------
 
 
-def prepare_clean_aoi_splits(clean_root: Path) -> tuple[Path, list[Path], list[dict[str, Any]]]:
-    """Return `(fixed_data_yaml, good_train_imgs, heldout_eval_manifest)` for NTUST Optical AOI."""
+def _merge_whu_mems_broken_wires(ntust_dir: Path, whu_dir: Path) -> int:
+    """Copy real broken-wire images from WHU MEMS (`whu_mems_aoi`) into NTUST `train/` once.
+
+    Maps WHU classes 0 (`aluminum_wire_bonding_broken`) & 4 (`gold_wire_bonding_broken`)
+    to NTUST class 0 (`broken wire`), leaving `valid/` and `test/` untouched.
+    """
+    marker = ntust_dir / ".whu_merged_ok"
+    if marker.exists() or not whu_dir.exists():
+        return 0
+    whu_train_imgs = whu_dir / "train" / "images"
+    whu_train_lbls = whu_dir / "train" / "labels"
+    if not whu_train_imgs.exists():
+        return 0
+
+    added = 0
+    for img_p in sorted(whu_train_imgs.glob("*")):
+        if img_p.name.startswith("."):
+            continue
+        lbl_p = whu_train_lbls / f"{img_p.stem}.txt"
+        if not lbl_p.exists():
+            continue
+        remapped_lines: list[str] = []
+        for line in lbl_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 5 and parts[0] in ("0", "4"):
+                remapped_lines.append("0 " + " ".join(parts[1:]))
+        if not remapped_lines:
+            continue
+        dst_img = ntust_dir / "train" / "images" / f"whu_{img_p.name}"
+        dst_lbl = ntust_dir / "train" / "labels" / f"whu_{img_p.stem}.txt"
+        shutil.copy2(img_p, dst_img)
+        dst_lbl.write_text("\n".join(remapped_lines) + "\n", encoding="utf-8")
+        added += 1
+
+    marker.write_text(f"merged={added}\n", encoding="utf-8")
+    if added:
+        print(f"[CleanAOI] Augmented NTUST train/ with +{added} real broken-wire images from WHU MEMS.")
+    return added
+
+
+def prepare_clean_aoi_splits(
+    clean_root: Path,
+) -> tuple[Path, list[Path], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return `(fixed_data_yaml, good_train_imgs, valid_manifest, test_manifest)` for Optical AOI."""
     src_ntust_dir = clean_root / "ntust_aoi"
+    src_whu_dir = clean_root / "whu_mems_aoi"
     # Stage dataset onto fast local SSD (/tmp) when running on Colab Drive FUSE mount
     if str(src_ntust_dir).startswith("/content/drive"):
-        ssd_ntust = Path("/tmp/ind_multimod_ssd/ntust_aoi")
+        ssd_ntust = Path("/tmp/ind_multimod_ssd/ntust_aoi_v3")
         if not (ssd_ntust / "data.yaml").exists():
-            print("[CleanAOI] Staging 471 NTUST images from Drive FUSE to local SSD (/tmp) once...")
+            print("[CleanAOI] Staging NTUST + WHU MEMS images from Drive FUSE to local SSD (/tmp)...")
             ssd_ntust.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(src_ntust_dir, ssd_ntust, dirs_exist_ok=True)
         ntust_dir = ssd_ntust
     else:
-        ntust_dir = src_ntust_dir
+        ntust_dir = src_ntust_dir.parent / "ntust_aoi_v3"
+        if not (ntust_dir / "data.yaml").exists():
+            shutil.copytree(src_ntust_dir, ntust_dir, dirs_exist_ok=True)
+
+    _merge_whu_mems_broken_wires(ntust_dir, src_whu_dir)
     raw_yaml = yaml.safe_load((ntust_dir / "data.yaml").read_text(encoding="utf-8"))
     names: list[str] = list(raw_yaml["names"])
 
-    # Rewrite data.yaml with absolute Drive paths so Ultralytics resolves splits reliably anywhere
     fixed_yaml_path = ntust_dir / "data_resolved.yaml"
     fixed_cfg = {
         "path": str(ntust_dir.resolve()),
@@ -126,53 +172,148 @@ def prepare_clean_aoi_splits(clean_root: Path) -> tuple[Path, list[Path], list[d
         if verdict == "OK":
             good_train_imgs.append(img_p)
 
-    eval_imgs = [
-        p
-        for p in (
-            sorted((ntust_dir / "valid" / "images").glob("*"))
-            + sorted((ntust_dir / "test" / "images").glob("*"))
-        )
-        if not p.name.startswith(".")
-    ]
-    bonders = ("BONDER-01", "BONDER-02", "BONDER-03")
-    eval_manifest: list[dict[str, Any]] = []
-    for idx, img_p in enumerate(eval_imgs):
-        gt_verdict, gt_cls = _parse_gt(img_p)
-        # Align telemetry regimes realistically with real optical defect types
-        if gt_verdict == "OK":
-            bonder_id = "BONDER-01"
-            regime = "nominal"
-        elif gt_cls in ("missing_wire", "broken_wire"):
-            bonder_id = "BONDER-02"
-            regime = "capillary_wear_usg_drop"
-        else:
-            bonder_id = "BONDER-03"
-            regime = "stage_thermal_airflow_drift"
+    def _build_manifest(img_paths: list[Path], prefix: str) -> list[dict[str, Any]]:
+        bonders = ("BONDER-01", "BONDER-02", "BONDER-03")
+        out: list[dict[str, Any]] = []
+        for idx, img_p in enumerate(img_paths):
+            if img_p.name.startswith("."):
+                continue
+            gt_verdict, gt_cls = _parse_gt(img_p)
+            if gt_verdict == "OK":
+                bonder_id, regime = "BONDER-01", "nominal"
+            elif gt_cls in ("missing_wire", "broken_wire"):
+                bonder_id, regime = "BONDER-02", "capillary_wear_usg_drop"
+            else:
+                bonder_id, regime = "BONDER-03", "stage_thermal_airflow_drift"
 
-        eval_manifest.append(
+            out.append(
+                {
+                    "unit_id": f"{prefix}-U{idx + 1:04d}",
+                    "strip_id": f"AOI-STRIP-{(idx // 12) + 1:02d}",
+                    "bonder_id": bonder_id if idx % 5 != 0 else bonders[idx % 3],
+                    "regime": regime,
+                    "perturbation_tag": "clean_real_aoi",
+                    "image_path": str(img_p),
+                    "image_name": img_p.name,
+                    "ground_truth_verdict": gt_verdict,
+                    "ground_truth_class": gt_cls,
+                }
+            )
+        return out
+
+    valid_imgs = sorted((ntust_dir / "valid" / "images").glob("*"))
+    test_imgs = sorted((ntust_dir / "test" / "images").glob("*"))
+    return (
+        fixed_yaml_path,
+        good_train_imgs[:24],
+        _build_manifest(valid_imgs, "AOI-VAL"),
+        _build_manifest(test_imgs, "AOI"),
+    )
+
+
+def _calibrate_aoi_thresholds_on_valid(
+    detector: PyTorchYoloDetector,
+    valid_manifest: list[dict[str, Any]],
+) -> dict[str, float]:
+    """Calibrate AOI YOLO confidence thresholds on `valid` split maximizing F2 (recall-focused)."""
+    defect_classes = ("broken_wire", "missing_wire", "sagged_wire")
+    per_img_max: list[tuple[str, dict[str, float]]] = []
+    for item in valid_manifest:
+        im = Image.open(item["image_path"]).convert("RGB")
+        cands = detector.detect(im, default_threshold=0.10, candidate_floor_factor=0.50)
+        cls_max = {c: 0.0 for c in defect_classes}
+        for d in cands:
+            if d.cls in cls_max:
+                cls_max[d.cls] = max(cls_max[d.cls], float(d.score))
+        per_img_max.append((item["ground_truth_verdict"], cls_max))
+
+    best_thr = 0.25
+    best_f2 = -1.0
+    for t in np.linspace(0.14, 0.50, 19):
+        tp = fp = fn = 0
+        for gt_v, cls_max in per_img_max:
+            pred_ng = any(v >= t for v in cls_max.values())
+            if gt_v == "NG" and pred_ng:
+                tp += 1
+            elif gt_v == "OK" and pred_ng:
+                fp += 1
+            elif gt_v == "NG" and not pred_ng:
+                fn += 1
+        # F2 score weights recall 4x higher than precision to eliminate missed defects
+        f2 = 5.0 * tp / max(5.0 * tp + 4.0 * fn + fp, 1e-8)
+        if f2 > best_f2:
+            best_f2 = f2
+            best_thr = float(t)
+
+    calibrated = {c: round(best_thr, 3) for c in defect_classes}
+    print(f"[CleanAOI] Valid-set F2-calibrated thresholds (F2={best_f2:.2%}): {calibrated}")
+    return calibrated
+
+
+def _evaluate_vlm_on_valid(
+    reviewer: WireBondVLMReviewer,
+    valid_manifest: list[dict[str, Any]],
+    workers: int = 3,
+) -> dict[str, Any]:
+    """Independently measure VLM prompt Precision/Recall/F1 on `valid` before touching `test`."""
+    tasks = [
+        (
+            item["unit_id"],
+            item["image_path"],
             {
-                "unit_id": f"AOI-U{idx + 1:04d}",
-                "strip_id": f"AOI-STRIP-{(idx // 12) + 1:02d}",
-                "bonder_id": bonder_id if idx % 5 != 0 else bonders[idx % 3],
-                "regime": regime,
-                "perturbation_tag": "clean_real_aoi",
-                "image_path": str(img_p),
-                "image_name": img_p.name,
-                "ground_truth_verdict": gt_verdict,
-                "ground_truth_class": gt_cls,
-            }
+                "unit_id": item["unit_id"],
+                "station_type": "AOI_OPTICAL",
+                "vlm_upload_mode": "full_1024",
+            },
+            item["ground_truth_verdict"],
         )
-    return fixed_yaml_path, good_train_imgs[:24], eval_manifest
+        for item in valid_manifest
+    ]
+    tp = fp = fn = tn = 0
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        fmap = {
+            pool.submit(reviewer.review_uncertain_unit, uid, ip, ctx): gt_v
+            for (uid, ip, ctx, gt_v) in tasks
+        }
+        for fut in as_completed(fmap):
+            gt_v = fmap[fut]
+            pred_v = fut.result().final_verdict
+            if gt_v == "NG" and pred_v == "NG":
+                tp += 1
+            elif gt_v == "OK" and pred_v == "NG":
+                fp += 1
+            elif gt_v == "NG" and pred_v == "OK":
+                fn += 1
+            else:
+                tn += 1
+
+    prec = tp / max(tp + fp, 1)
+    rec = tp / max(tp + fn, 1)
+    f1 = 2 * prec * rec / max(prec + rec, 1e-9)
+    res = {
+        "valid_units": len(valid_manifest),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "tn": tn,
+        "precision": round(prec, 4),
+        "recall": round(rec, 4),
+        "f1": round(f1, 4),
+    }
+    print(f"[CleanAOI] Independent VLM Valid-Set Eval (n={len(valid_manifest)}): {res}")
+    return res
 
 
 def ensure_trained_aoi_yolo(
     data_yaml: Path,
+    valid_manifest: list[dict[str, Any]],
     models_dir: Path,
-    epochs: int = 40,
+    epochs: int = 50,
     imgsz: int = 640,
     retrain: bool = False,
 ) -> PyTorchYoloDetector:
-    target_pt = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v2.pt"
+    target_pt = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v3.pt"
+    thr_json = models_dir / f"clean_ntust_aoi_yolo11n_{imgsz}_v3.thresholds.json"
     pretrained_dir = models_dir / "pretrained"
     if not target_pt.exists() or retrain:
         from ultralytics import YOLO
@@ -180,7 +321,7 @@ def ensure_trained_aoi_yolo(
         base_pt = resolve_yolo_weight_path("yolo11n.pt", pretrained_dir)
         device = str(select_torch_device())
         print(
-            f"[CleanAOI] Fine-tuning compact YOLO11n ({imgsz}px, {epochs} epochs, rot/flip aug) on real NTUST micrographs..."
+            f"[CleanAOI] Fine-tuning recall-boosted YOLO11n ({imgsz}px, {epochs} epochs, mosaic+mixup+rot/flip) on NTUST+WHU..."
         )
         model = YOLO(str(base_pt))
         res = model.train(
@@ -191,9 +332,12 @@ def ensure_trained_aoi_yolo(
             degrees=15.0,
             flipud=0.5,
             fliplr=0.5,
+            mosaic=1.0,
+            mixup=0.15,
+            scale=0.5,
             device=device,
             project=str(models_dir.parent / "runs"),
-            name=f"ntust_aoi_yolo11n_{imgsz}_v2",
+            name=f"ntust_aoi_yolo11n_{imgsz}_v3",
             exist_ok=True,
             verbose=False,
         )
@@ -203,16 +347,19 @@ def ensure_trained_aoi_yolo(
     else:
         print(f"[CleanAOI] Reusing persisted fine-tuned YOLO11n -> {target_pt}")
 
-    return PyTorchYoloDetector(
+    det = PyTorchYoloDetector(
         weights_pt=target_pt,
         pretrained_dir=pretrained_dir,
-        class_thresholds={
-            "broken_wire": 0.40,
-            "missing_wire": 0.40,
-            "sagged_wire": 0.40,
-        },
+        class_thresholds={"broken_wire": 0.25, "missing_wire": 0.25, "sagged_wire": 0.25},
         enable_tiling=False,
     )
+    if thr_json.exists() and not retrain:
+        det.class_thresholds = json.loads(thr_json.read_text(encoding="utf-8"))
+        print(f"[CleanAOI] Loaded calibrated thresholds: {det.class_thresholds}")
+    else:
+        det.class_thresholds = _calibrate_aoi_thresholds_on_valid(det, valid_manifest)
+        thr_json.write_text(json.dumps(det.class_thresholds, indent=2), encoding="utf-8")
+    return det
 
 
 # ---------------------------------------------------------------------------
@@ -606,9 +753,12 @@ def execute_clean_track(
     reports_dir.mkdir(parents=True, exist_ok=True)
 
     detector: EdgeDetector
+    valid_manifest_aoi: list[dict[str, Any]] = []
     if track == "aoi":
-        yaml_p, good_refs, eval_manifest = prepare_clean_aoi_splits(clean_root)
-        detector = ensure_trained_aoi_yolo(yaml_p, models_dir, retrain=retrain)
+        yaml_p, good_refs, valid_manifest_aoi, eval_manifest = prepare_clean_aoi_splits(clean_root)
+        detector = ensure_trained_aoi_yolo(
+            yaml_p, valid_manifest_aoi, models_dir, retrain=retrain
+        )
         patch_pt = models_dir / "clean_aoi_patchcore.pt"
     else:
         train_pairs, valid_pairs, good_refs, eval_manifest = prepare_clean_xray_splits(
@@ -634,20 +784,20 @@ def execute_clean_track(
     telem_parquet = track_workspace / f"telemetry_{track}.parquet"
     telem_df = synthesize_stage1a_telemetry(eval_manifest, output_parquet=telem_parquet)
 
-    router = SmartTriageRouter(SmartTriageConfig(low_ratio_alpha=0.58, high_ratio_beta=1.22))
+    router = SmartTriageRouter(SmartTriageConfig(low_ratio_alpha=0.50, high_ratio_beta=1.22))
     bus = DriveFileBus(track_workspace / "triage_bus")
     bus.reset()
     viz_store = DebugVisualStore(track_workspace) if save_debug_visuals else None
     viz_records: list[dict[str, Any]] = []
 
     print(
-        f"[{track.upper()}] Running 640px v2 Edge Inference + Smart Triage on {len(eval_manifest)} held-out clean units..."
+        f"[{track.upper()}] Running 640px v3 Edge Inference + Smart Triage on {len(eval_manifest)} held-out test units..."
     )
     latencies: list[float] = []
     for item in eval_manifest:
         img = Image.open(item["image_path"]).convert("RGB")
         t0 = time.perf_counter()
-        cands, det_mask = detector.detect_with_mask(img, candidate_floor_factor=0.52)
+        cands, det_mask = detector.detect_with_mask(img, candidate_floor_factor=0.45)
         anom = patchcore.check(img)
         outcome = router.route(img, cands, anom)
         lat_ms = (time.perf_counter() - t0) * 1000.0
@@ -721,17 +871,24 @@ def execute_clean_track(
         f"UNCERTAIN={bw_summary.uncertain_count} | Bandwidth Saved={bw_summary.bandwidth_saved_ratio:.2%}"
     )
 
-    # Cloud VLM Review using production 22KB `micro_roi` [Global + 1:1 Crop] view!
+    # Cloud VLM Review (`full_1024` for Optical AOI so full wire span is visible; `micro_roi` for X-Ray)
     provider = create_vlm_provider_from_env(workspace=workspace)
     reviewer = WireBondVLMReviewer(
         provider=provider,
         cache_path=workspace / "vlm_cache" / f"reviews_clean_{track}.jsonl",
     )
+    if track == "aoi" and valid_manifest_aoi:
+        valid_vlm_stats = _evaluate_vlm_on_valid(reviewer, valid_manifest_aoi, workers=workers)
+        (reports_dir / "vlm_valid_eval.json").write_text(
+            json.dumps(valid_vlm_stats, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
+    vlm_mode = "full_1024" if track == "aoi" else "micro_roi"
     merged = bus.load_events_df().merge(telem_df, on="unit_id", suffixes=("", "_telem"))
     unc_df = merged[merged["triage_level"] == "UNCERTAIN"]
     print(
-        f"[{track.upper()}] Cloud VLM ({provider.provider_name}, mode=micro_roi ~22KB) "
-        f"reviewing {len(unc_df)} UNCERTAIN units..."
+        f"[{track.upper()}] Cloud VLM ({provider.provider_name}, mode={vlm_mode}) "
+        f"reviewing {len(unc_df)} UNCERTAIN test units..."
     )
 
     tasks = []
@@ -749,7 +906,7 @@ def execute_clean_track(
             "unit_id": uid,
             "station_type": station_type,
             "bonder_id": row["bonder_id"],
-            "vlm_upload_mode": "micro_roi",
+            "vlm_upload_mode": vlm_mode,
             "focus_box": top_box,
             "focus_norm_xy": q_xy,
             "triage_reason": row["triage_reason"],

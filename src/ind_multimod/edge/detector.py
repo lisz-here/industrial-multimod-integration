@@ -27,9 +27,16 @@ NON_DEFECT_CLASSES: frozenset[str] = frozenset(
 )
 
 
+DEFECT_CLASS_ALIASES: dict[str, str] = {
+    "sagged_loop": "sagged_wire",
+    "sagging_loop": "sagged_wire",
+}
+
+
 def canonicalize_defect_name(raw_name: str) -> str:
-    """Normalize dataset class names (e.g. 'wire sweep' -> 'wire_sweep', 'broken-wire' -> 'broken_wire')."""
-    return raw_name.strip().lower().replace(" ", "_").replace("-", "_")
+    """Normalize dataset class names and unify synonyms (e.g. 'sagged_loop' -> 'sagged_wire')."""
+    norm = raw_name.strip().lower().replace(" ", "_").replace("-", "_")
+    return DEFECT_CLASS_ALIASES.get(norm, norm)
 
 
 PRETRAINED_WEIGHT_URLS: dict[str, str] = {

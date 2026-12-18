@@ -18,9 +18,10 @@ import httpx
 import numpy as np
 from PIL import Image
 
+from ..edge.detector import canonicalize_defect_name
 from ..schemas import VLMReviewResult
 
-PROMPT_VERSION = "wb-v1.1"
+PROMPT_VERSION = "wb-v1.2"
 DEFAULT_VLM_BASE_URL = "https://mapi.szsuanli.com/v1"
 DEFAULT_VLM_MODEL = "qwen3-vl-plus"
 
@@ -139,10 +140,15 @@ def build_wirebond_review_prompt(context: dict[str, Any]) -> str:
     """Build semiconductor packaging domain prompt for Optical AOI (1A) and X-Ray AXI (1B)."""
     station = context.get("station_type", "AOI_OPTICAL")
     imaging_guide = (
-        "当前为【塑封前光学显微 AOI】图像。请重点区分：金属焊盘镜面高光反光（pad_specular_glare）、"
-        "银胶正常纹理（silver_epoxy_texture）或正常排线背景等伪缺陷，与真实的断线（broken_wire）、漏焊（missing_wire）、"
-        "第一焊点金球脱焊/偏心（lifted_ball / off_center_ball）、第二焊点鱼尾翘起（lifted_stitch）、"
-        "冲丝/塌丝（wire_sweep / sagging_loop）或未知晶粒表面异物/划伤（die_surface_contamination）。"
+        "当前为【塑封前光学显微 AOI】图像（含芯片焊盘与键合金线）。\n"
+        "请以【高召回、宁严勿漏】为原则，仔细检查画面中每一根金线与每一个焊盘：\n"
+        "1) 只要观察到以下任一异常特征，必须判定为真实缺陷 `\"NG\"`：\n"
+        "   - 塌线/线弧弯曲变形（`sagged_wire`）：金线明显下垂、呈现不规则波浪/S型/折线弯曲或贴近基板；\n"
+        "   - 断线（`broken_wire`）：金线中间或焊点根部断裂、悬空或线尾翘起；\n"
+        "   - 漏焊/缺线（`missing_wire`）：焊盘上有焊球、压痕或空焊盘却没有引出完整金线；\n"
+        "   - 焊球偏移/脱焊（`off_center_ball` / `lifted_ball` / `lifted_stitch`）或晶粒异物划伤（`die_surface_contamination`）。\n"
+        "2) 注意：金属焊盘表面本身存在颗粒反光与局部亮斑，这是光学显微成像的正常背景质感，**切勿因为看到焊盘反光就将已经弯曲、塌陷或断开的金线误判为 `pad_specular_glare` 而放行**。\n"
+        "3) 只有当所有金线笔直连续、弧度正常、焊点饱满且无缺失时，才判定为 `\"OK\"`。"
         if station == "AOI_OPTICAL"
         else "当前为【塑封后 X-Ray 透视 AXI】图像（左图为全芯片概览及黄框定位，右图为该黄框区域的 1:1 高清微距放大特写）。\n"
         "请仔细逐根核查右图微距特写及左图全貌中的金线与引脚：\n"
@@ -160,7 +166,7 @@ def build_wirebond_review_prompt(context: dict[str, Any]) -> str:
         "{\n"
         '  "is_real_defect": true 或 false,\n'
         '  "final_verdict": "NG" 或 "OK",\n'
-        '  "refined_defect_class": "good 或具体缺陷英文类名(如 lifted_stitch, broken_wire, wire_sweep, die_surface_contamination 等)",\n'
+        '  "refined_defect_class": "good 或具体缺陷英文类名(如 sagged_wire, broken_wire, missing_wire, lifted_stitch, wire_sweep 等)",\n'
         '  "severity": "NONE" | "MINOR" | "MAJOR" | "CRITICAL",\n'
         '  "false_alarm_type": "若为误报填写伪缺陷类型(如 pad_specular_glare / normal_layout_variation / xray_wire_crossing_projection)，否则填 none",\n'
         '  "visual_evidence": "一句话描述视觉形态判据（中文）",\n'
@@ -531,11 +537,13 @@ class WireBondVLMReviewer:
             parsed = self._fallback.analyze_image(img_bytes, mime, prompt, context)
             used_provider = f"{self.provider.provider_name}(fallback)"
 
+        raw_cls = str(parsed.get("refined_defect_class", "unknown"))
+        norm_cls = "good" if raw_cls.strip().lower() == "good" else canonicalize_defect_name(raw_cls)
         return VLMReviewResult(
             unit_id=unit_id,
             is_real_defect=bool(parsed.get("is_real_defect", True)),
             final_verdict="NG" if parsed.get("final_verdict") == "NG" else "OK",
-            refined_defect_class=str(parsed.get("refined_defect_class", "unknown")),
+            refined_defect_class=norm_cls,
             severity=parsed.get("severity", "MAJOR"),
             false_alarm_type=str(parsed.get("false_alarm_type", "none")),
             visual_evidence=str(parsed.get("visual_evidence", "")),
