@@ -397,6 +397,12 @@ def main() -> None:
     parser.add_argument("--workspace", type=Path, default=Path("./pi_bundle"))
     parser.add_argument("--track", choices=["aoi", "xray", "both"], default="both")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument(
+        "--tag",
+        type=str,
+        default="",
+        help="Optional suffix for report filenames (default: <track>_YYYYMMDD_HHMMSS so reports never overwrite).",
+    )
     args = parser.parse_args()
 
     clean_root = _unpack_if_needed(args.workspace / "datasets")
@@ -444,13 +450,14 @@ def main() -> None:
 
     rep_dir = args.workspace / "reports_pi"
     rep_dir.mkdir(parents=True, exist_ok=True)
-    (rep_dir / "pi_benchmark_report.json").write_text(
+    suffix = args.tag.strip() or f"{args.track}_{time.strftime('%Y%m%d_%H%M%S')}"
+    (rep_dir / f"pi_benchmark_report_{suffix}.json").write_text(
         json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    md_path = rep_dir / "pi_benchmark_report.md"
+    md_path = rep_dir / f"pi_benchmark_report_{suffix}.md"
     md_path.write_text(_render_markdown_report(results, threads=args.threads), encoding="utf-8")
 
-    csv_path = rep_dir / "pi_per_image_metrics.csv"
+    csv_path = rep_dir / f"pi_per_image_metrics_{suffix}.csv"
     if all_rows:
         with csv_path.open("w", newline="", encoding="utf-8") as fh:
             writer = csv.DictWriter(fh, fieldnames=list(all_rows[0].keys()))
