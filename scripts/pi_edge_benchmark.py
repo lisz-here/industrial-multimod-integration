@@ -87,7 +87,9 @@ def _load_aoi_test_items(clean_root: Path) -> list[tuple[Path, str, str]]:
     raw_yaml = yaml.safe_load((ntust_dir / "data.yaml").read_text(encoding="utf-8"))
     names = list(raw_yaml["names"])
     items: list[tuple[Path, str, str]] = []
-    for sp in ("valid", "test"):
+    test_imgs = sorted((ntust_dir / "test" / "images").glob("*"))
+    splits = ("test",) if len([p for p in test_imgs if not p.name.startswith(".")]) >= 30 else ("valid", "test")
+    for sp in splits:
         for img_p in sorted((ntust_dir / sp / "images").glob("*")):
             if img_p.name.startswith("."):
                 continue

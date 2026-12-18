@@ -7,16 +7,16 @@
   ],
   "img_size": 640,
   "class_thresholds": {
-    "broken_wire": 0.3,
-    "missing_wire": 0.16,
-    "sagged_wire": 0.16
+    "broken_wire": 0.24,
+    "missing_wire": 0.24,
+    "sagged_wire": 0.38
   },
   "tile_wh": [
     1280,
-    900
+    1365
   ],
   "tile_stride_xy": [
     768,
-    465
+    1365
   ]
 }
